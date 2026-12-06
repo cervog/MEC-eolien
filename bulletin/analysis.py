@@ -156,7 +156,7 @@ def flows_table(flows: Optional[pd.DataFrame], labels: dict) -> Optional[pd.Data
     table = pd.DataFrame({
         "frontiere": [labels.get(z, z) for z in mean.index],
         "net_mw": mean.values,
-        "export_max_mw": flows.max().values,
+        "export_max_mw": flows.max().clip(lower=0).values,
         "import_max_mw": (-flows).max().clip(lower=0).values,
     })
     return table.sort_values("net_mw", key=abs, ascending=False).reset_index(drop=True)

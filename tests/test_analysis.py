@@ -71,3 +71,9 @@ def test_ponderation_population():
     t = weather.weighted_daily(payload, "temperature_2m_mean").iloc[0]
     poids = [v[2] for v in weather.VILLES.values()]
     assert abs(t - 10 * poids[0] / sum(poids)) < 1e-9
+
+
+def test_frontiere_toujours_importatrice():
+    idx = pd.date_range(TODAY - DAY, periods=24, freq="h", tz=TZ)
+    t = an.flows_table(pd.DataFrame({"ES": [-1000.0] * 12 + [-2000.0] * 12}, index=idx), FRONTIERES)
+    assert t.loc[0, "export_max_mw"] == 0 and t.loc[0, "import_max_mw"] == 2000
