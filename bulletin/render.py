@@ -7,8 +7,9 @@ from pathlib import Path
 import pandas as pd
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+from . import analysis as an
 from . import indicators as ind
-from .sources import MarketData
+from .sources import FRONTIERES, VOISINS_PRIX, MarketData
 
 SEUIL_RETOURS_MW = 100  # en dessous, les retours sont seulement comptés dans le total
 
@@ -65,6 +66,33 @@ def couleur_prix(p: float, lo: float, hi: float) -> str:
     return f"#{r:02x}{g:02x}78"
 
 
+def fondamentaux(hier: an.DayFactors, auj: an.DayFactors) -> list[dict]:
+    """Lignes du tableau « hier / aujourd'hui / écart » de l'analyse des prix."""
+    def ligne(label, unite, a, b, d=1, sens=None):
+        ecart = None if a is None or b is None or pd.isna(a) or pd.isna(b) else b - a
+        couleur = "#374151"
+        if ecart is not None and sens:  # sens : +1 si une hausse pousse les prix vers le haut
+            couleur = "#b91c1c" if ecart * sens > 0 else "#15803d"
+        return {"label": label, "unite": unite, "hier": nombre(a, d), "auj": nombre(b, d),
+                "ecart": "–" if ecart is None else ("+" if ecart > 0 else "") + nombre(ecart, d),
+                "couleur": couleur}
+
+    spot = lambda f: f.spot.base if f.spot else None
+    rows = [
+        ligne("Spot base", "€/MWh", spot(hier), spot(auj)),
+        ligne("Température moyenne France", "°C", hier.temp, auj.temp, sens=-1),
+        ligne("Écart à la normale", "°C", hier.temp_ecart, auj.temp_ecart),
+        ligne("Consommation moyenne", "GW", hier.load_mean, auj.load_mean, sens=1),
+        ligne("Pic de consommation", "GW", hier.load_peak, auj.load_peak, sens=1),
+        ligne("Éolien moyen", "GW", hier.wind, auj.wind, sens=-1),
+        ligne("Solaire moyen", "GW", hier.solar, auj.solar, sens=-1),
+        ligne("Demande résiduelle moyenne", "GW", hier.residual_mean, auj.residual_mean, sens=1),
+        ligne("Nucléaire disponible", "GW", hier.nuclear, auj.nuclear, sens=-1),
+        ligne("Solde exportateur (day-ahead)", "GW", hier.export, auj.export, sens=1),
+    ]
+    return [r for r in rows if r["hier"] != "–" or r["auj"] != "–"]
+
+
 def build_context(data: MarketData) -> dict:
     now = data.now
     today = now.normalize()
@@ -91,8 +119,24 @@ def build_context(data: MarketData) -> dict:
     if dispo is not None and "Nucléaire" in dispo.index:
         nucleaire = dispo.loc["Nucléaire"]
 
+    hier = an.day_factors(data, today - day, now - day, outages)
+    aujourdhui = an.day_factors(data, today, now, outages)
+    voisins = an.neighbours_table(data.neighbour_prices, data.prices, VOISINS_PRIX, today)
+    meteo = None
+    if data.weather is not None and not data.weather.empty:
+        meteo = data.weather.copy()
+        meteo["label"] = [("Hier" if d < today else "Aujourd'hui" if d == today else "Demain")
+                          for d in meteo.index.normalize()]
+
     return {
         "now": now,
+        "hier": hier,
+        "aujourdhui": aujourdhui,
+        "analyse": an.analysis(hier, aujourdhui, voisins),
+        "fondamentaux": fondamentaux(hier, aujourdhui),
+        "meteo": meteo,
+        "echanges": an.flows_table(data.flows, FRONTIERES),
+        "voisins": voisins,
         "titre_date": date_longue(today),
         "veille": veille,
         "jour": jour,

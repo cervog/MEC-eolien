@@ -25,6 +25,13 @@ class MarketData:
     generation: Optional[pd.DataFrame] = None  # MW par type de production, J-1
     installed: Optional[pd.Series] = None  # MW installés par type de production
     outages: Optional[pd.DataFrame] = None  # indisponibilités au format entsoe-py (doc A80)
+    # Données complémentaires pour l'analyse des prix (facultatives, sans source de secours).
+    load: Optional[pd.DataFrame] = None  # MW : colonnes « actual » (J-1) et « forecast » (J-1 à J+1)
+    res_forecast: Optional[pd.DataFrame] = None  # MW prévus : Solar, Wind Onshore, Wind Offshore
+    net_position: Optional[pd.Series] = None  # MW, position nette day-ahead (+ = export)
+    flows: Optional[pd.DataFrame] = None  # MW, flux physiques nets par frontière J-1 (+ = export)
+    neighbour_prices: Optional[dict] = None  # zone -> série de prix day-ahead (€/MWh)
+    weather: Optional[pd.DataFrame] = None  # température France par jour (cf. weather.py)
     errors: dict[str, str] = field(default_factory=dict)
     sources: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
@@ -56,6 +63,69 @@ def _entsoe_queries(client, now: pd.Timestamp) -> dict:
     }
 
 
+# Frontières de la France (zones ENTSO-E) et libellés affichés.
+FRONTIERES = {"BE": "Belgique", "DE_LU": "Allemagne", "CH": "Suisse", "IT_NORD": "Italie",
+              "ES": "Espagne", "GB": "Grande-Bretagne"}
+# Zones voisines dont on affiche le prix day-ahead (la Grande-Bretagne n'est plus publiée par ENTSO-E).
+VOISINS_PRIX = {"DE_LU": "Allemagne", "BE": "Belgique", "NL": "Pays-Bas", "CH": "Suisse",
+                "IT_NORD": "Italie (Nord)", "ES": "Espagne"}
+
+
+def _per_zone(zones, query) -> dict:
+    """Interroge chaque zone ; une zone en échec est ignorée, toutes en échec -> erreur."""
+    out, errors = {}, []
+    for zone in zones:
+        try:
+            out[zone] = query(zone)
+        except Exception as exc:
+            errors.append(f"{zone} ({type(exc).__name__})")
+    if not out:
+        raise RuntimeError("aucune zone n'a répondu : " + ", ".join(errors))
+    return out
+
+
+def _net_flows(client, start, end) -> pd.DataFrame:
+    """Flux physiques nets France -> voisin (MW, + = export), au pas horaire."""
+    def net(zone):
+        export = client.query_crossborder_flows(ZONE, zone, start=start, end=end)
+        imp = client.query_crossborder_flows(zone, ZONE, start=start, end=end)
+        s = export.tz_convert(start.tz).resample("h").mean().sub(
+            imp.tz_convert(start.tz).resample("h").mean(), fill_value=0)
+        return s
+    return pd.DataFrame(_per_zone(FRONTIERES, net))
+
+
+def _load(client, today, day) -> pd.DataFrame:
+    forecast = client.query_load_forecast(ZONE, start=today - day, end=today + 2 * day)
+    frame = {"forecast": forecast.iloc[:, 0]}
+    try:
+        frame["actual"] = client.query_load(ZONE, start=today - day, end=today).iloc[:, 0]
+    except Exception:
+        pass
+    return pd.DataFrame(frame)
+
+
+def _complement_queries(client, now: pd.Timestamp) -> dict:
+    """Données complémentaires : nom -> (attribut, requête). Échecs tolérés, pas de secours."""
+    from .weather import fetch_weather
+
+    today = now.normalize()
+    day = pd.Timedelta(days=1)
+    queries = {"Météo": ("weather", lambda: fetch_weather(now))}
+    if client is not None:
+        queries.update({
+            "Consommation": ("load", lambda: _load(client, today, day)),
+            "Prévision éolien/solaire": ("res_forecast", lambda: client.query_wind_and_solar_forecast(
+                ZONE, start=today - day, end=today + 2 * day)),
+            "Position nette": ("net_position", lambda: client.query_net_position(
+                ZONE, start=today - day, end=today + 2 * day, dayahead=True)),
+            "Échanges aux frontières": ("flows", lambda: _net_flows(client, today - day, today)),
+            "Prix des voisins": ("neighbour_prices", lambda: _per_zone(VOISINS_PRIX, lambda z: client.query_day_ahead_prices(
+                z, start=today - day, end=today + 2 * day))),
+        })
+    return queries
+
+
 def fetch(token: Optional[str], now: pd.Timestamp) -> MarketData:
     data = MarketData(now=now)
     client = None
@@ -80,5 +150,11 @@ def fetch(token: Optional[str], now: pd.Timestamp) -> MarketData:
                     data.notes.append(f"{name} : ENTSO-E en échec ({primary_error}), repli sur {fb_name}.")
             elif primary_error:
                 data.errors[name] = f"ENTSO-E : {primary_error} · {fb_name} : {data.errors[name]}"
+        setattr(data, attr, value)
+
+    for name, (attr, query) in _complement_queries(client, now).items():
+        value = data.attempt(name, query)
+        if value is not None:
+            data.sources[name] = "Open-Meteo" if name == "Météo" else ENTSOE
         setattr(data, attr, value)
     return data

@@ -107,13 +107,54 @@ def demo_outages(now: pd.Timestamp) -> pd.DataFrame:
     return df.set_index("created_doc_time").sort_index()
 
 
+def demo_load(start: pd.Timestamp, days: int = 3) -> pd.DataFrame:
+    idx = pd.date_range(start, periods=days * 96, freq="15min", tz=TZ)
+    h = idx.hour + idx.minute / 60
+    level = np.repeat([60000, 63500, 62000][:days], 96)
+    load = level + 6000 * np.exp(-((h - 19) ** 2) / 6) + 4000 * np.exp(-((h - 9) ** 2) / 4) - 7000 * np.exp(-((h - 4) ** 2) / 6)
+    forecast = pd.Series(load + 800, index=idx)
+    actual = pd.Series(load, index=idx)[: 96]
+    return pd.DataFrame({"forecast": forecast, "actual": actual})
+
+
+def demo_res_forecast(start: pd.Timestamp, days: int = 3) -> pd.DataFrame:
+    idx = pd.date_range(start, periods=days * 96, freq="15min", tz=TZ)
+    h = idx.hour + idx.minute / 60
+    sun = np.clip(np.sin((h - 7) / 12 * np.pi), 0, None)
+    wind = np.repeat([7400, 4200, 5000][:days], 96)
+    return pd.DataFrame({"Solar": 9000 * sun, "Wind Onshore": wind * 0.9, "Wind Offshore": wind * 0.1}, index=idx)
+
+
+def demo_weather(today: pd.Timestamp) -> pd.DataFrame:
+    idx = pd.date_range(today - pd.Timedelta(days=1), periods=3, freq="D", tz=TZ)
+    df = pd.DataFrame({"temp_moy": [6.8, 4.9, 5.6], "temp_min": [3.1, 1.2, 2.0], "temp_max": [10.2, 8.4, 9.1],
+                       "normale": [6.1, 6.0, 6.0]}, index=idx)
+    df["ecart"] = df["temp_moy"] - df["normale"]
+    return df
+
+
 def demo_data(now: pd.Timestamp) -> MarketData:
     today = now.normalize()
+    start = today - pd.Timedelta(days=1)
+    flows_idx = pd.date_range(start, periods=24, freq="h", tz=TZ)
+    rng = np.random.default_rng(1)
+    flows = pd.DataFrame({z: base + rng.normal(0, 400, 24) for z, base in
+                          {"BE": 1800, "DE_LU": 2500, "CH": 2900, "IT_NORD": 3100, "ES": -400, "GB": 2600}.items()},
+                         index=flows_idx)
     return MarketData(
         now=now,
-        prices=demo_prices(today - pd.Timedelta(days=1)),
-        generation=demo_generation(today - pd.Timedelta(days=1)),
+        prices=demo_prices(start),
+        generation=demo_generation(start),
         installed=demo_installed(),
         outages=demo_outages(now),
-        sources={name: "démo" for name in ("Prix spot", "Production", "Capacités installées", "Indisponibilités")},
+        load=demo_load(start),
+        res_forecast=demo_res_forecast(start),
+        net_position=pd.Series(np.repeat([11500.0, 9800.0, 10500.0], 96),
+                               index=pd.date_range(start, periods=288, freq="15min", tz=TZ)),
+        flows=flows,
+        neighbour_prices={z: demo_prices(start, seed=i + 1) + shift for i, (z, shift) in
+                          enumerate({"DE_LU": 18.0, "BE": 4.0, "NL": 9.0, "CH": 12.0, "IT_NORD": 35.0, "ES": -6.0}.items())},
+        weather=demo_weather(today),
+        sources={name: "démo" for name in ("Prix spot", "Production", "Capacités installées", "Indisponibilités",
+                                            "Météo", "Consommation", "Échanges aux frontières", "Prix des voisins")},
     )

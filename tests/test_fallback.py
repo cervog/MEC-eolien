@@ -94,6 +94,8 @@ def _fake_fallbacks(monkeypatch, fail=()):
         return (f"secours-{name}", fetch)
 
     monkeypatch.setattr(sources, "fallback_for", fallback_for)
+    # Pas d'appel réseau aux données complémentaires (météo, etc.) dans les tests.
+    monkeypatch.setattr(sources, "_complement_queries", lambda client, now: {})
 
 
 def test_bascule_vers_le_secours(monkeypatch):

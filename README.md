@@ -9,11 +9,18 @@ spot et la disponibilité du parc de production français.
 |---|---|---|
 | Chiffres clés | Spot base J+1 et variation vs J, nucléaire disponible, total indisponible | — |
 | Prix spot day-ahead | Base, pointe 8h-20h, min/max horodatés, durée de prix négatifs pour J-1, J, J+1 ; profil horaire J+1 | Day-ahead prices (A44) |
+| Analyse des prix | Constats, facteurs haussiers/baissiers et synthèse ; tableau hier / aujourd'hui (spot, température, consommation, éolien, solaire, demande résiduelle, nucléaire disponible, solde exportateur) | Load (A65), Wind & solar forecast (A69), Net position day-ahead + Open-Meteo |
+| Météo France | Température moyenne pondérée par la population (8 villes), min/max, normale sur 20 ans et écart, J-1 à J+1 | Open-Meteo (sans clé) |
 | Disponibilité du parc | Installé / indisponible / disponible / taux par filière pilotable | Unavailability of generation units (A80) + Installed capacity (A68) |
 | Nouvelles fortuites | Indisponibilités fortuites en cours déclarées depuis moins de 24 h | A80 |
 | Retours sous 7 jours | Unités dont la fin d'indisponibilité est annoncée dans la semaine | A80 |
 | Principales indisponibilités | Top 15 des unités indisponibles (MW, type, fin prévue) | A80 |
 | Mix de production d'hier | GWh et part par filière | Actual generation per type (A75) |
+| Échanges aux interconnexions | Solde moyen d'hier par frontière (BE, DE, CH, IT, ES, GB), export/import max | Physical flows (A11) |
+| Prix des voisins | Base, pointe, écart vs France et base de la veille (DE, BE, NL, CH, IT Nord, ES) | Day-ahead prices (A44) |
+
+Ces données complémentaires n'ont pas de source de secours : si l'une manque, la section
+correspondante est vide et l'analyse se fait avec ce qui reste.
 
 Les déclarations d'indisponibilité sont dédoublonnées : on garde la dernière révision
 de chaque déclaration, on retire les déclarations annulées ou retirées, et une unité
@@ -99,6 +106,8 @@ bulletin/
   sources.py      appels ENTSO-E (entsoe-py) et bascule vers les secours
   fallback.py     sources de secours sans clé (Energy-Charts, open data EDF)
   indicators.py   calculs (fonctions pures, testées)
+  analysis.py     facteurs explicatifs des prix et analyse hier / aujourd'hui
+  weather.py      températures France (Open-Meteo) et normales
   render.py       mise en forme, formats français, objet du mail
   templates/      gabarit HTML du mail (styles en ligne pour les clients mail)
   mailer.py       envoi SMTP
@@ -114,6 +123,6 @@ tests/
   tendances (disponibilité nucléaire sur 30 jours, comparaison avec l'an dernier).
 - **Prix à terme** (calendaire, trimestre, mois) : données EEX payantes, ou sources
   publiques en différé.
-- **Interconnexions** : solde exportateur et capacités disponibles aux frontières.
+- **Interconnexions** : capacités disponibles (NTC) aux frontières.
 - **Alertes** : mail immédiat sur une nouvelle indisponibilité fortuite nucléaire au-delà
   d'un seuil, ou sur des prix négatifs J+1.
