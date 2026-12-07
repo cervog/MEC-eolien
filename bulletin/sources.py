@@ -2,6 +2,7 @@
 
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -78,11 +79,13 @@ VOISINS_PRIX = {"DE_LU": "Allemagne", "BE": "Belgique", "NL": "Pays-Bas", "CH": 
 
 
 def _per_zone(zones, query) -> dict:
-    """Interroge chaque zone ; une zone en échec est ignorée, toutes en échec -> erreur."""
+    """Interroge les zones en parallèle ; une zone en échec est ignorée, toutes en échec -> erreur."""
     out, errors = {}, []
-    for zone in zones:
+    with ThreadPoolExecutor(max_workers=len(zones)) as pool:
+        futures = {zone: pool.submit(query, zone) for zone in zones}
+    for zone, fut in futures.items():
         try:
-            out[zone] = query(zone)
+            out[zone] = fut.result()
         except Exception as exc:
             errors.append(f"{zone} ({type(exc).__name__})")
     if not out:
@@ -93,8 +96,10 @@ def _per_zone(zones, query) -> dict:
 def _net_flows(client, start, end) -> pd.DataFrame:
     """Flux physiques nets France -> voisin (MW, + = export), au pas horaire."""
     def net(zone):
-        export = client.query_crossborder_flows(ZONE, zone, start=start, end=end)
-        imp = client.query_crossborder_flows(zone, ZONE, start=start, end=end)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_exp = pool.submit(client.query_crossborder_flows, ZONE, zone, start=start, end=end)
+            f_imp = pool.submit(client.query_crossborder_flows, zone, ZONE, start=start, end=end)
+        export, imp = f_exp.result(), f_imp.result()
         s = export.tz_convert(start.tz).resample("h").mean().sub(
             imp.tz_convert(start.tz).resample("h").mean(), fill_value=0)
         return s
@@ -142,8 +147,17 @@ def fetch(token: Optional[str], now: pd.Timestamp) -> MarketData:
     else:
         data.notes.append("Pas de clé ENTSO-E : sources de secours utilisées.")
 
-    for name, (attr, query) in _entsoe_queries(client, now).items():
-        value = data.attempt(name, query) if client is not None else None
+    # Toutes les requêtes principales et complémentaires partent en parallèle (ENTSO-E
+    # peut mettre plusieurs dizaines de secondes par requête) ; les secours restent séquentiels.
+    main = _entsoe_queries(client, now)
+    extra = _complement_queries(client, now)
+    with ThreadPoolExecutor(max_workers=len(main) + len(extra)) as pool:
+        primary = {name: pool.submit(data.attempt, name, query)
+                   for name, (attr, query) in main.items()} if client is not None else {}
+        complements = {name: pool.submit(data.attempt, name, query) for name, (attr, query) in extra.items()}
+
+    for name, (attr, query) in main.items():
+        value = primary[name].result() if client is not None else None
         if value is not None:
             data.sources[name] = ENTSOE
         else:
@@ -158,8 +172,8 @@ def fetch(token: Optional[str], now: pd.Timestamp) -> MarketData:
                 data.errors[name] = f"ENTSO-E : {primary_error} · {fb_name} : {data.errors[name]}"
         setattr(data, attr, value)
 
-    for name, (attr, query) in _complement_queries(client, now).items():
-        value = data.attempt(name, query)
+    for name, (attr, query) in extra.items():
+        value = complements[name].result()
         if value is not None:
             data.sources[name] = "Open-Meteo" if name == "Météo" else ENTSOE
         setattr(data, attr, value)
