@@ -1,5 +1,7 @@
 """Récupération des données brutes : ENTSO-E en priorité, sources de secours sinon."""
 
+import sys
+import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -37,11 +39,15 @@ class MarketData:
     notes: list[str] = field(default_factory=list)
 
     def attempt(self, name: str, fetch: Callable):
+        t0 = time.monotonic()
         try:
             value = fetch()
         except Exception as exc:  # une source en panne ne doit pas bloquer l'envoi
             self.errors[name] = f"{type(exc).__name__}: {exc}"
             return None
+        finally:
+            # Durée de chaque requête dans le journal du run, pour repérer une source lente.
+            print(f"[durée] {name} : {time.monotonic() - t0:.1f} s", file=sys.stderr)
         if value is None or (hasattr(value, "empty") and value.empty and name != "Indisponibilités"):
             self.errors[name] = "réponse vide"
             return None
