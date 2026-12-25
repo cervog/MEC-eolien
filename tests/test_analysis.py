@@ -77,3 +77,28 @@ def test_frontiere_toujours_importatrice():
     idx = pd.date_range(TODAY - DAY, periods=24, freq="h", tz=TZ)
     t = an.flows_table(pd.DataFrame({"ES": [-1000.0] * 12 + [-2000.0] * 12}, index=idx), FRONTIERES)
     assert t.loc[0, "export_max_mw"] == 0 and t.loc[0, "import_max_mw"] == 2000
+
+
+def _voisins(var):
+    return pd.DataFrame([
+        {"zone": "France", "base": 100.0, "peak": 110.0, "ecart": 0.0, "veille": 80.0},
+        {"zone": "Allemagne", "base": 105.0, "peak": 115.0, "ecart": 5.0, "veille": 105.0 - var},
+        {"zone": "Belgique", "base": 103.0, "peak": 112.0, "ecart": 3.0, "veille": 103.0 - var},
+    ])
+
+
+def test_synthese_majorite_et_voisins():
+    s = an._synthese(20.0, ["a", "b"], ["c"], 1.0, _voisins(25.0))
+    assert "plutôt orientés (2 facteur(s) contre 1) à la hausse, cohérents" in s
+    assert "même sens (variation médiane +25,0 €)" in s
+
+
+def test_synthese_contrastee_et_voisins_inverses():
+    s = an._synthese(28.1, ["a", "b"], ["c", "d"], 0.3, _voisins(-10.0))
+    assert s.startswith("Fondamentaux français contrastés") and "+0,3 GW" in s
+    assert "sens inverse" in s
+
+
+def test_synthese_sans_facteur_ni_voisins():
+    assert an._synthese(3.0, [], [], None, None) is None
+    assert "orientés à la baisse" in an._synthese(-30.0, [], ["x"], -5.0, None)

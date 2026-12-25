@@ -195,6 +195,42 @@ def _delta(a, b):
     return None if a is None or b is None or pd.isna(a) or pd.isna(b) else a - b
 
 
+def _variation_voisins(voisins: Optional[pd.DataFrame]) -> Optional[float]:
+    """Variation médiane du prix base des voisins vs la veille (€/MWh)."""
+    if voisins is None or "veille" not in voisins:
+        return None
+    autres = voisins[voisins["zone"] != "France"]
+    var = (autres["base"] - pd.to_numeric(autres["veille"], errors="coerce")).dropna()
+    return float(var.median()) if len(var) else None
+
+
+def _synthese(d_spot: float, hausse: list, baisse: list, d_resid, voisins) -> Optional[str]:
+    """Phrase de synthèse : sens des fondamentaux français, puis tendance des voisins."""
+    sens_spot = "hausse" if d_spot > 0 else "baisse"
+    var_v = _variation_voisins(voisins)
+    phrases = []
+    nh, nb = len(hausse), len(baisse)
+    if nh or nb:
+        if nh != nb:
+            sens_f = "hausse" if nh > nb else "baisse"
+            accord = "cohérents avec" if (sens_f == "hausse") == (d_spot > 0) else "en décalage avec"
+            orient = "orientés" if not (nh and nb) else f"plutôt orientés ({max(nh, nb)} facteur(s) contre {min(nh, nb)})"
+            phrases.append(f"Les fondamentaux français sont {orient} à la {sens_f}, {accord} la {sens_spot} du spot ({_signe(d_spot)} €).")
+        else:
+            txt = f"Fondamentaux français contrastés pour une {sens_spot} du spot de {_signe(d_spot)} €"
+            if d_resid is not None:
+                txt += f" : la demande résiduelle, qui les résume, varie de {_signe(d_resid)} GW"
+            phrases.append(txt + ".")
+    if var_v is not None and abs(var_v) >= 5 and abs(d_spot) >= 5:
+        if (var_v > 0) == (d_spot > 0):
+            phrases.append(f"Les voisins évoluent dans le même sens (variation médiane {_signe(var_v)} €) : "
+                           f"le spot français suit en grande partie la tendance européenne.")
+        else:
+            phrases.append(f"Les voisins évoluent en sens inverse (variation médiane {_signe(var_v)} €) : "
+                           f"le mouvement du spot français est propre à la France.")
+    return " ".join(phrases) or None
+
+
 def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame]) -> dict:
     """Constats factuels et liste des facteurs haussiers / baissiers du jour vs la veille."""
     constats, hausse, baisse = [], [], []
@@ -297,16 +333,7 @@ def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame])
             constats.append(txt + " ; ".join(parts) + ".")
 
     synthese = None
-    if cur.spot is not None and prev.spot is not None and (hausse or baisse):
-        d_spot = cur.spot.base - prev.spot.base
-        sens_spot = "hausse" if d_spot > 0 else "baisse"
-        if hausse and not baisse:
-            accord = "cohérents avec" if d_spot > 0 else "en décalage avec"
-            synthese = f"Les fondamentaux français sont orientés à la hausse, {accord} la {sens_spot} du spot ({_signe(d_spot)} €)."
-        elif baisse and not hausse:
-            accord = "cohérents avec" if d_spot < 0 else "en décalage avec"
-            synthese = f"Les fondamentaux français sont orientés à la baisse, {accord} la {sens_spot} du spot ({_signe(d_spot)} €)."
-        else:
-            synthese = f"Fondamentaux contrastés pour une {sens_spot} du spot de {_signe(d_spot)} €."
+    if cur.spot is not None and prev.spot is not None:
+        synthese = _synthese(cur.spot.base - prev.spot.base, hausse, baisse, d_resid, voisins)
 
     return {"constats": constats, "hausse": hausse, "baisse": baisse, "synthese": synthese}
