@@ -102,3 +102,44 @@ def test_synthese_contrastee_et_voisins_inverses():
 def test_synthese_sans_facteur_ni_voisins():
     assert an._synthese(3.0, [], [], None, None) is None
     assert "orientés à la baisse" in an._synthese(-30.0, [], ["x"], -5.0, None)
+
+
+def test_edition_midi():
+    data = demo_data(NOW)
+    ctx = build_context(data, "midi")
+    assert ctx["aujourdhui"].day == TODAY + DAY and ctx["hier"].day == TODAY
+    assert ctx["mix"] is None and ctx["echanges"] is None
+    assert all("vs aujourd'hui" in c for c in ctx["analyse"]["constats"] if " vs " in c)
+    from bulletin.render import subject
+    sujet = subject(ctx)
+    assert sujet.startswith("Bulletin J+1 électricité FR – 07/12/2026 · Spot base")
+    html = render_html(ctx)
+    assert "Édition J+1" in html and "ce qui change demain" in html
+    assert "Mix de production" not in html and "Échanges aux interconnexions" not in html
+    assert "Base aujourd&#39;hui" in html or "Base aujourd'hui" in html
+
+
+def test_edition_midi_refuse_sans_prix_j1(capsys):
+    from bulletin.__main__ import main
+    import bulletin.demo as demo
+    orig = demo.demo_data
+    def sans_j1(now):
+        d = orig(now)
+        d.prices = d.prices[d.prices.index < now.normalize() + DAY]
+        return d
+    demo.demo_data = sans_j1
+    try:
+        assert main(["--demo", "--edition", "midi"]) == 2
+    finally:
+        demo.demo_data = orig
+    assert "Prix spot J+1 absents" in capsys.readouterr().err
+
+
+def test_publication_j1(monkeypatch):
+    from bulletin import fallback, sources
+    idx = pd.date_range(TODAY - DAY, periods=3 * 96, freq="15min", tz=TZ)
+    complet = pd.Series(50.0, index=idx)
+    monkeypatch.setattr(fallback, "energy_charts_prices", lambda now: complet)
+    assert sources.day_ahead_published(None, NOW)
+    monkeypatch.setattr(fallback, "energy_charts_prices", lambda now: complet[complet.index < TODAY + DAY])
+    assert not sources.day_ahead_published(None, NOW)

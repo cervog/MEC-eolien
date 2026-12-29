@@ -178,3 +178,33 @@ def fetch(token: Optional[str], now: pd.Timestamp) -> MarketData:
             data.sources[name] = "Open-Meteo" if name == "Météo" else ENTSOE
         setattr(data, attr, value)
     return data
+
+
+def _day_complete(prices: Optional[pd.Series], day: pd.Timestamp) -> bool:
+    """Vrai si la journée a au moins 20 heures de prix publiés."""
+    if prices is None or prices.empty:
+        return False
+    sl = prices[(prices.index >= day) & (prices.index < day + pd.Timedelta(days=1))].dropna()
+    return sl.index.floor("h").nunique() >= 20
+
+
+def day_ahead_published(token: Optional[str], now: pd.Timestamp) -> bool:
+    """Les prix spot France du lendemain sont-ils publiés ? ENTSO-E, puis Energy-Charts."""
+    from .fallback import energy_charts_prices
+
+    tomorrow = now.normalize() + pd.Timedelta(days=1)
+    if token:
+        from entsoe import EntsoePandasClient
+
+        try:
+            client = EntsoePandasClient(api_key=token)
+            prices = client.query_day_ahead_prices(ZONE, start=tomorrow, end=tomorrow + pd.Timedelta(days=1))
+            if _day_complete(prices, tomorrow):
+                return True
+        except Exception as exc:
+            print(f"[attente] ENTSO-E : {type(exc).__name__}", file=sys.stderr)
+    try:
+        return _day_complete(energy_charts_prices(now), tomorrow)
+    except Exception as exc:
+        print(f"[attente] Energy-Charts : {type(exc).__name__}", file=sys.stderr)
+        return False

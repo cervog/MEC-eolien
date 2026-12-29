@@ -231,14 +231,17 @@ def _synthese(d_spot: float, hausse: list, baisse: list, d_resid, voisins) -> Op
     return " ".join(phrases) or None
 
 
-def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame]) -> dict:
-    """Constats factuels et liste des facteurs haussiers / baissiers du jour vs la veille."""
+def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame], ref: str = "hier") -> dict:
+    """Constats factuels et liste des facteurs haussiers / baissiers du jour vs la veille.
+
+    `ref` : libellé du jour de comparaison (« hier » le matin, « aujourd'hui » pour l'édition J+1).
+    """
     constats, hausse, baisse = [], [], []
 
     if cur.spot is not None:
         txt = f"Spot base {_n(cur.spot.base)} €/MWh"
         if prev.spot is not None:
-            txt += f" ({_signe(cur.spot.base - prev.spot.base)} € vs hier)"
+            txt += f" ({_signe(cur.spot.base - prev.spot.base)} € vs {ref})"
         txt += f", maximum {_n(cur.spot.max)} € à {cur.spot.max_at:%Hh%M}, minimum {_n(cur.spot.min)} € à {cur.spot.min_at:%Hh%M}."
         if cur.residual_hourly is not None:
             h = cur.spot.max_at.floor("h")
@@ -253,7 +256,7 @@ def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame])
         if cur.temp_ecart is not None:
             txt += f", soit {_signe(cur.temp_ecart)} °C par rapport à la normale"
         if d_temp is not None:
-            txt += f" ({_signe(d_temp)} °C vs hier)"
+            txt += f" ({_signe(d_temp)} °C vs {ref})"
         constats.append(txt + ".")
         if d_temp is not None and d_temp <= -SEUILS["temp"]:
             hausse.append(f"temps plus froid ({_signe(d_temp)} °C)")
@@ -265,7 +268,7 @@ def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame])
         txt = (f"Consommation ({cur.load_source}) : {_n(cur.load_mean)} GW en moyenne, pic de "
                f"{_n(cur.load_peak)} GW à {cur.load_peak_at:%Hh}")
         if d_load is not None:
-            txt += f" ({_signe(d_load)} GW vs hier, {prev.load_source})"
+            txt += f" ({_signe(d_load)} GW vs {ref}, {prev.load_source})"
         constats.append(txt + ".")
         if d_load is not None and d_load >= SEUILS["load"]:
             hausse.append(f"consommation en hausse ({_signe(d_load)} GW)")
@@ -276,7 +279,7 @@ def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame])
         d_w, d_s = _delta(cur.wind, prev.wind), _delta(cur.solar, prev.solar)
         txt = f"Renouvelables ({cur.res_source}) : éolien {_n(cur.wind)} GW, solaire {_n(cur.solar)} GW en moyenne"
         if d_w is not None:
-            txt += f" ({_signe(d_w)} et {_signe(d_s)} GW vs hier)"
+            txt += f" ({_signe(d_w)} et {_signe(d_s)} GW vs {ref})"
         constats.append(txt + ".")
         d_res = _delta(cur.wind + cur.solar, (prev.wind or 0) + (prev.solar or 0)) if prev.wind is not None else None
         if d_res is not None and d_res <= -SEUILS["res"]:
@@ -288,14 +291,14 @@ def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame])
     if cur.residual_mean is not None:
         txt = f"Demande résiduelle (consommation − éolien − solaire) : {_n(cur.residual_mean)} GW en moyenne"
         if d_resid is not None:
-            txt += f" ({_signe(d_resid)} GW vs hier)"
+            txt += f" ({_signe(d_resid)} GW vs {ref})"
         constats.append(txt + ".")
 
     d_nuc = _delta(cur.nuclear, prev.nuclear)
     if cur.nuclear is not None:
         txt = f"Nucléaire disponible : {_n(cur.nuclear)} GW"
         if d_nuc is not None:
-            txt += f" ({_signe(d_nuc)} GW vs hier à la même heure)"
+            txt += f" ({_signe(d_nuc)} GW vs {ref} à la même heure)"
         constats.append(txt + ".")
         if d_nuc is not None and d_nuc <= -SEUILS["nuc"]:
             hausse.append(f"moins de nucléaire disponible ({_signe(d_nuc)} GW)")
@@ -307,7 +310,7 @@ def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame])
         sens = "exportatrice" if cur.export >= 0 else "importatrice"
         txt = f"Échanges (programme day-ahead) : France {sens} nette de {_n(abs(cur.export))} GW en moyenne"
         if d_exp is not None:
-            txt += f" ({_signe(d_exp)} GW vs hier)"
+            txt += f" ({_signe(d_exp)} GW vs {ref})"
         constats.append(txt + ".")
         if d_exp is not None and d_exp >= SEUILS["export"]:
             hausse.append(f"exports en hausse ({_signe(d_exp)} GW)")
@@ -319,7 +322,7 @@ def analysis(prev: DayFactors, cur: DayFactors, voisins: Optional[pd.DataFrame])
         couples = list(autres.loc[autres["ecart"].abs() < 1, "zone"])
         moins_chers = list(autres.loc[autres["ecart"] <= -1, "zone"])
         plus_chers = list(autres.loc[autres["ecart"] >= 1, "zone"])
-        txt = "Voisins (base du jour) : "
+        txt = "Voisins (prix base) : "
         parts = []
         if couples:
             parts.append(f"prix quasi identique à la France pour {', '.join(couples)} (pas de congestion)")

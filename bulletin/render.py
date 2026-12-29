@@ -93,10 +93,19 @@ def fondamentaux(hier: an.DayFactors, auj: an.DayFactors) -> list[dict]:
     return [r for r in rows if r["hier"] != "–" or r["auj"] != "–"]
 
 
-def build_context(data: MarketData) -> dict:
+EDITIONS = ("matin", "midi")
+
+
+def build_context(data: MarketData, edition: str = "matin") -> dict:
+    """Contexte du gabarit. Édition « matin » : J comparé à J-1 ; « midi » : J+1 (prix publiés
+    vers 13h) comparé à J."""
+    if edition not in EDITIONS:
+        raise ValueError(f"édition inconnue : {edition}")
     now = data.now
     today = now.normalize()
     day = pd.Timedelta(days=1)
+    midi = edition == "midi"
+    cible = today + day if midi else today  # jour analysé
 
     veille = ind.price_stats(data.prices, today - day)
     jour = ind.price_stats(data.prices, today)
@@ -119,9 +128,11 @@ def build_context(data: MarketData) -> dict:
     if dispo is not None and "Nucléaire" in dispo.index:
         nucleaire = dispo.loc["Nucléaire"]
 
-    hier = an.day_factors(data, today - day, now - day, outages)
-    aujourdhui = an.day_factors(data, today, now, outages)
-    voisins = an.neighbours_table(data.neighbour_prices, data.prices, VOISINS_PRIX, today)
+    # « hier » / « aujourdhui » : jour de comparaison et jour analysé (J / J+1 pour l'édition de midi).
+    hier = an.day_factors(data, cible - day, now - day + (day if midi else pd.Timedelta(0)), outages)
+    aujourdhui = an.day_factors(data, cible, now + (day if midi else pd.Timedelta(0)), outages)
+    voisins = an.neighbours_table(data.neighbour_prices, data.prices, VOISINS_PRIX, cible)
+    ref = "aujourd'hui" if midi else "hier"
     meteo = None
     if data.weather is not None and not data.weather.empty:
         meteo = data.weather.copy()
@@ -132,19 +143,23 @@ def build_context(data: MarketData) -> dict:
         "now": now,
         "hier": hier,
         "aujourdhui": aujourdhui,
-        "analyse": an.analysis(hier, aujourdhui, voisins),
+        "edition": edition,
+        "lab_ref": "Aujourd'hui" if midi else "Hier",
+        "lab_cible": "Demain" if midi else "Aujourd'hui",
+        "ref_mot": ref,
+        "analyse": an.analysis(hier, aujourdhui, voisins, ref=ref),
         "fondamentaux": fondamentaux(hier, aujourdhui),
         "meteo": meteo,
-        "echanges": an.flows_table(data.flows, FRONTIERES),
+        "echanges": None if midi else an.flows_table(data.flows, FRONTIERES),
         "voisins": voisins,
-        "titre_date": date_longue(today),
+        "titre_date": date_longue(cible),
         "veille": veille,
         "jour": jour,
         "lendemain": lendemain,
         "reference": reference,
         "profil": profil,
         "profil_cells": profil_cells,
-        "mix": ind.generation_mix(data.generation),
+        "mix": None if midi else ind.generation_mix(data.generation),
         "dispo": dispo,
         "nucleaire": nucleaire,
         "current": current,
@@ -159,6 +174,13 @@ def build_context(data: MarketData) -> dict:
 
 
 def subject(ctx: dict) -> str:
+    if ctx.get("edition") == "midi":
+        parts = [f"Bulletin J+1 électricité FR – {ctx['now'] + pd.Timedelta(days=1):%d/%m/%Y}"]
+        if ctx["lendemain"] is not None:
+            parts.append(f"Spot base {nombre(ctx['lendemain'].base)} €/MWh")
+        if ctx["aujourdhui"].nuclear is not None:
+            parts.append(f"Nucléaire dispo demain {nombre(ctx['aujourdhui'].nuclear, 1)} GW")
+        return " · ".join(parts)
     parts = [f"Bulletin électricité FR – {ctx['now']:%d/%m/%Y}"]
     if ctx["lendemain"] is not None:
         parts.append(f"Spot J+1 base {nombre(ctx['lendemain'].base)} €/MWh")

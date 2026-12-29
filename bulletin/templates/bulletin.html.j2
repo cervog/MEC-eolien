@@ -13,7 +13,7 @@
 <tr><td align="center" style="padding:16px 8px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:680px;background:#ffffff;border-radius:6px;">
 <tr><td style="background:#1f3a5f;color:#ffffff;padding:18px 20px;border-radius:6px 6px 0 0;">
-  <div style="font-size:12px;letter-spacing:1px;text-transform:uppercase;opacity:.8;">Bulletin marché électrique · France</div>
+  <div style="font-size:12px;letter-spacing:1px;text-transform:uppercase;opacity:.8;">Bulletin marché électrique · France{% if edition == "midi" %} · Édition J+1 (résultats day-ahead){% endif %}</div>
   <div style="font-size:20px;font-weight:bold;margin-top:4px;">{{ titre_date | capitalize }}</div>
 </td></tr>
 <!--RESUME-->
@@ -87,7 +87,7 @@
 {% else %}{{ vide() }}{% endif %}
 
 {# ---------- Analyse des prix ---------- #}
-<h2 style="{{ h2 }}">Analyse des prix : ce qui a changé depuis hier</h2>
+<h2 style="{{ h2 }}">Analyse des prix : {{ "ce qui change demain par rapport à aujourd'hui" if edition == "midi" else "ce qui a changé depuis hier" }}</h2>
 {% if analyse.constats %}
 <ul style="font-size:13px;line-height:1.5;margin:0 0 8px;padding-left:18px;">
   {% for c in analyse.constats %}<li style="margin-bottom:3px;">{{ c }}</li>{% endfor %}
@@ -107,14 +107,14 @@
 {% endif %}
 {% if fondamentaux %}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
-  <tr><th style="{{ th }}">Fondamental</th><th style="{{ thr }}">Hier</th><th style="{{ thr }}">Aujourd'hui</th><th style="{{ thr }}">Écart</th></tr>
+  <tr><th style="{{ th }}">Fondamental</th><th style="{{ thr }}">{{ lab_ref }}</th><th style="{{ thr }}">{{ lab_cible }}</th><th style="{{ thr }}">Écart</th></tr>
   {% for r in fondamentaux %}
   <tr><td style="{{ td }}">{{ r.label }} <span style="color:#6b7280;font-size:11px;">{{ r.unite }}</span></td>
       <td style="{{ tdr }}">{{ r.hier }}</td><td style="{{ tdr }}font-weight:bold;">{{ r.auj }}</td>
       <td style="{{ tdr }}color:{{ r.couleur }};">{{ r.ecart }}</td></tr>
   {% endfor %}
 </table>
-<p style="{{ note }}">Hier : consommation et production réalisées ; aujourd'hui : prévisions publiées la veille (ENTSO-E). Demande résiduelle = consommation − éolien − solaire, à couvrir par le nucléaire, l'hydraulique, le thermique et les échanges. Nucléaire disponible lu à la même heure. En rouge, un écart qui pousse les prix à la hausse ; en vert, à la baisse.</p>
+<p style="{{ note }}">{% if edition == "midi" %}Aujourd'hui et demain : prévisions de consommation et de production (ENTSO-E), position nette day-ahead issue des résultats du jour.{% else %}Hier : consommation et production réalisées ; aujourd'hui : prévisions publiées la veille (ENTSO-E).{% endif %} Demande résiduelle = consommation − éolien − solaire, à couvrir par le nucléaire, l'hydraulique, le thermique et les échanges. Nucléaire disponible lu à la même heure. En rouge, un écart qui pousse les prix à la hausse ; en vert, à la baisse.</p>
 {% elif not analyse.constats %}{{ vide() }}{% endif %}
 
 {# ---------- Météo ---------- #}
@@ -197,6 +197,7 @@
 </table>
 {% elif top_indispo is not none %}{{ vide("Aucune indisponibilité en cours.") }}{% else %}{{ vide() }}{% endif %}
 
+{% if edition != "midi" %}
 {# ---------- Mix ---------- #}
 <h2 style="{{ h2 }}">Mix de production d'hier</h2>
 {% if mix is not none %}
@@ -227,12 +228,13 @@
 </table>
 <p style="{{ note }}">Flux physiques moyens sur la journée d'hier (ENTSO-E), solde France → voisin. Export/import max : moyennes horaires extrêmes.</p>
 {% else %}{{ vide() }}{% endif %}
+{% endif %}
 
 {# ---------- Prix des voisins ---------- #}
-<h2 style="{{ h2 }}">Prix spot des pays voisins (aujourd'hui, €/MWh)</h2>
+<h2 style="{{ h2 }}">Prix spot des pays voisins ({{ lab_cible | lower }}, €/MWh)</h2>
 {% if voisins is not none %}
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
-  <tr><th style="{{ th }}">Zone</th><th style="{{ thr }}">Base</th><th style="{{ thr }}">Pointe</th><th style="{{ thr }}">Écart vs France</th><th style="{{ thr }}">Base hier</th></tr>
+  <tr><th style="{{ th }}">Zone</th><th style="{{ thr }}">Base</th><th style="{{ thr }}">Pointe</th><th style="{{ thr }}">Écart vs France</th><th style="{{ thr }}">Base {{ ref_mot }}</th></tr>
   {% for _, r in voisins.iterrows() %}
   <tr style="{{ 'background:#fff7ed;' if r['zone'] == 'France' else '' }}"><td style="{{ td }}{{ 'font-weight:bold;' if r['zone'] == 'France' else '' }}">{{ r['zone'] }}</td>
       <td style="{{ tdr }}font-weight:bold;">{{ r['base'] | nombre(1) }}</td><td style="{{ tdr }}">{{ r['peak'] | nombre(1) }}</td>

@@ -5,6 +5,8 @@ name: Bulletin électricité
 # Envoi en deux runs : le premier génère le bulletin sans l'envoyer ; Claude en rédige
 # le résumé puis relance avec source_run (le bulletin du premier run, repris tel quel)
 # et resume (placé en tête du mail).
+# Édition de midi (edition=midi, tâche planifiée vers 13h) : analyse J+1 dès la publication
+# des prix day-ahead ; le run vérifie toutes les 5 minutes, jusqu'à 90 minutes, que les prix sont sortis.
 on:
   workflow_dispatch:
     inputs:
@@ -20,6 +22,11 @@ on:
         description: "Identifiant d'un run dont reprendre le bulletin au lieu de le régénérer (facultatif)"
         type: string
         default: ""
+      edition:
+        description: "matin : J vs J-1 ; midi : J+1 vs J (attend la publication des prix J+1)"
+        type: choice
+        options: [matin, midi]
+        default: matin
 
 permissions:
   contents: read
@@ -56,11 +63,12 @@ jobs:
           RESUME: ${{ inputs.resume }}
           SOURCE: ${{ inputs.source_run != '' && 'precedent/bulletin.html' || '' }}
           SEND: ${{ inputs.send && '--send' || '' }}
+          EDITION: ${{ inputs.edition || 'matin' }}
         run: |
           if [ -n "$SOURCE" ]; then
             python -m bulletin --from-html "$SOURCE" --resume "$RESUME" --out bulletin.html --print $SEND
           else
-            python -m bulletin --resume "$RESUME" --out bulletin.html --print $SEND
+            python -m bulletin --edition "$EDITION" --attendre-prix 90 --resume "$RESUME" --out bulletin.html --print $SEND
           fi
       - uses: actions/upload-artifact@v4
         if: always()
