@@ -139,7 +139,7 @@ def test_publication_j1(monkeypatch):
     from bulletin import fallback, sources
     idx = pd.date_range(TODAY - DAY, periods=3 * 96, freq="15min", tz=TZ)
     complet = pd.Series(50.0, index=idx)
-    monkeypatch.setattr(fallback, "energy_charts_prices", lambda now: complet)
+    monkeypatch.setattr(fallback, "energy_charts_prices", lambda now, timeout=None: complet)
     assert sources.day_ahead_published(None, NOW)
-    monkeypatch.setattr(fallback, "energy_charts_prices", lambda now: complet[complet.index < TODAY + DAY])
+    monkeypatch.setattr(fallback, "energy_charts_prices", lambda now, timeout=None: complet[complet.index < TODAY + DAY])
     assert not sources.day_ahead_published(None, NOW)

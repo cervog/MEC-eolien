@@ -60,8 +60,8 @@ ENERGY_CHARTS_TYPES = {
 }
 
 
-def _get_json(path: str, **params) -> dict:
-    resp = requests.get(f"{ENERGY_CHARTS}/{path}", params=params, timeout=TIMEOUT)
+def _get_json(path: str, timeout: float = TIMEOUT, **params) -> dict:
+    resp = requests.get(f"{ENERGY_CHARTS}/{path}", params=params, timeout=timeout)
     resp.raise_for_status()
     return resp.json()
 
@@ -99,9 +99,9 @@ def parse_energy_charts_power(payload: dict) -> pd.DataFrame:
     return pd.DataFrame(columns).sort_index()
 
 
-def energy_charts_prices(now: pd.Timestamp) -> pd.Series:
+def energy_charts_prices(now: pd.Timestamp, timeout: float = TIMEOUT) -> pd.Series:
     today = now.normalize()
-    prices = parse_energy_charts_prices(_get_json("price", bzn="FR", **_window(now, 2, 3)))
+    prices = parse_energy_charts_prices(_get_json("price", timeout=timeout, bzn="FR", **_window(now, 2, 3)))
     return prices[(prices.index >= today - pd.Timedelta(days=1)) & (prices.index < today + pd.Timedelta(days=2))]
 
 

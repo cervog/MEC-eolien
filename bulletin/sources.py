@@ -204,7 +204,8 @@ def day_ahead_published(token: Optional[str], now: pd.Timestamp) -> bool:
         except Exception as exc:
             print(f"[attente] ENTSO-E : {type(exc).__name__}", file=sys.stderr)
     try:
-        return _day_complete(energy_charts_prices(now), tomorrow)
+        # Délai court : la vérification est répétée toutes les 5 minutes.
+        return _day_complete(energy_charts_prices(now, timeout=20), tomorrow)
     except Exception as exc:
         print(f"[attente] Energy-Charts : {type(exc).__name__}", file=sys.stderr)
         return False
