@@ -2,6 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import bulletin.prevision
+
 from bulletin import TZ, prevision as pv
 from bulletin.demo import demo_data
 from bulletin.render import build_context, render_html, subject
@@ -77,3 +79,19 @@ def test_rendu_prevision():
     assert "Prév. J+1" in subject(ctx)
     ctx = build_context(demo_data(NOW), "midi")
     assert "Prév. J+2" in subject(ctx)
+
+
+def test_telechargement_par_tranches(monkeypatch):
+    monkeypatch.setattr(pv.time, "sleep", lambda s: None)
+    appels = []
+
+    def fetch(s, e):
+        appels.append((s, e))
+        if len(appels) == 2:
+            raise RuntimeError("599")
+        return pd.Series(1.0, index=pd.date_range(s, e, freq="h", tz=TZ, inclusive="left"))
+
+    start = pd.Timestamp("2026-01-01", tz=TZ)
+    out = pv._fetch_chunked(fetch, start, start + pd.Timedelta(days=200))
+    assert len(appels) == 4  # 3 tranches + 1 réessai
+    assert out.index.min() == start

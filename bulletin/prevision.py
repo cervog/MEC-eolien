@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -142,6 +143,27 @@ def _merge(old: Optional[pd.Series | pd.DataFrame], new):
     return out[~out.index.duplicated(keep="last")].sort_index()
 
 
+def _fetch_chunked(fetch_prices: Callable, start: pd.Timestamp, end: pd.Timestamp,
+                   jours: int = 90, essais: int = 4) -> pd.Series:
+    """Prix par tranches de `jours`, avec réessais : ENTSO-E refuse parfois les longues périodes (erreur 599)."""
+    parts = []
+    t = start
+    while t < end:
+        t_end = min(t + pd.Timedelta(days=jours), end)
+        for essai in range(essais):
+            try:
+                parts.append(fetch_prices(t, t_end))
+                break
+            except Exception as exc:
+                if essai == essais - 1:
+                    raise
+                print(f"[prévision] prix {t:%d/%m/%Y}-{t_end:%d/%m/%Y} : {type(exc).__name__}, nouvel essai",
+                      file=sys.stderr)
+                time.sleep(10 * (essai + 1))
+        t = t_end
+    return pd.concat(parts)
+
+
 def update_history(fetch_prices: Callable[[pd.Timestamp, pd.Timestamp], pd.Series],
                    now: pd.Timestamp) -> tuple[pd.Series, pd.DataFrame]:
     """Historique horaire des prix et de la météo, complété depuis le cache."""
@@ -149,7 +171,7 @@ def update_history(fetch_prices: Callable[[pd.Timestamp, pd.Timestamp], pd.Serie
     prices, meteo = _load_cache("prix"), _load_cache("meteo")
 
     start_p = DEBUT_HISTORIQUE if prices is None else prices.index.max().normalize() - pd.Timedelta(days=3)
-    prices = _merge(prices, _hourly(fetch_prices(start_p, end)))
+    prices = _merge(prices, _hourly(_fetch_chunked(fetch_prices, start_p, end)))
     _save_cache("prix", prices)
 
     start_m = DEBUT_HISTORIQUE if meteo is None else meteo.index.max().normalize() - pd.Timedelta(days=5)
