@@ -41,7 +41,11 @@ def synthetique(monkeypatch, tmp_path):
     monkeypatch.setattr(pv, "CACHE_DIR", tmp_path)
     monkeypatch.setattr(pv, "DEBUT_HISTORIQUE", start)
     monkeypatch.setattr(pv, "JOURS_TEST", 20)
-    monkeypatch.setattr(pv, "weather_history", lambda s, e: meteo[(meteo.index >= s) & (meteo.index < e + pd.Timedelta(days=1))])
+    archive = lambda url, params: meteo[(meteo.index >= pd.Timestamp(params["start_date"], tz=TZ))
+                                        & (meteo.index < pd.Timestamp(params["end_date"], tz=TZ) + pd.Timedelta(days=1))
+                                        & (meteo.index < NOW.normalize() - pd.Timedelta(days=5))] if "start_date" in params \
+        else meteo[(meteo.index >= NOW.normalize() - pd.Timedelta(days=14)) & (meteo.index < NOW.normalize() + pd.Timedelta(days=1))]
+    monkeypatch.setattr(pv, "_weather_request", archive)
     monkeypatch.setattr(pv, "weather_forecast", lambda: meteo[meteo.index >= NOW.normalize() - pd.Timedelta(days=3)])
     known = lambda s, e: prices[(prices.index >= s) & (prices.index < min(e, NOW.normalize() + pd.Timedelta(days=1)))]
     return prices, known

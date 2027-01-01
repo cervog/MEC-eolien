@@ -7,7 +7,7 @@ de 13h (une fois les prix J+1 connus).
 Données ouvertes :
 - prix spot France depuis 2023 (ENTSO-E) : niveau récent du marché, qui résume aussi
   le coût du gaz et du CO2 (non disponibles en open data) ;
-- prévisions météo archivées puis courantes (Open-Meteo) : température France pondérée
+- météo observée (réanalyse ERA5) puis prévue (Open-Meteo) : température France pondérée
   par la population, vent à 100 m sur les zones éoliennes françaises et allemandes,
   rayonnement solaire ;
 - calendrier : heure, jour de la semaine, jours fériés, trêve de Noël.
@@ -37,7 +37,7 @@ QUANTILES = (0.1, 0.5, 0.9)
 JOURS_TEST = 60  # période de test hors échantillon pour mesurer la précision
 TIMEOUT = 120
 
-HIST_FORECAST = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"  # réanalyse ERA5, ~5 jours de retard
 FORECAST = "https://api.open-meteo.com/v1/forecast"
 
 # Points météo : (latitude, longitude, poids).
@@ -118,16 +118,17 @@ def _weather_request(url: str, params: dict) -> pd.DataFrame:
     return df[df.index.notna()].dropna(how="all")
 
 
-def weather_history(start: pd.Timestamp, end: pd.Timestamp, jours: int = 180, essais: int = 3) -> pd.DataFrame:
-    """Prévisions météo archivées, par tranches de `jours` (une requête de plusieurs années expire)."""
+def weather_history(start: pd.Timestamp, end: pd.Timestamp, jours: int = 366, essais: int = 3) -> pd.DataFrame:
+    """Météo observée (réanalyse ERA5) par tranches de `jours`, puis les derniers jours
+    (que la réanalyse ne couvre pas encore) d'après l'API de prévision."""
     parts = []
     t = start.normalize()
     while t <= end:
         t_end = min(t + pd.Timedelta(days=jours - 1), end)
         for essai in range(essais):
             try:
-                parts.append(_weather_request(HIST_FORECAST, {"start_date": f"{t:%Y-%m-%d}",
-                                                              "end_date": f"{t_end:%Y-%m-%d}"}))
+                parts.append(_weather_request(ARCHIVE, {"start_date": f"{t:%Y-%m-%d}",
+                                                        "end_date": f"{t_end:%Y-%m-%d}"}))
                 break
             except Exception as exc:
                 if essai == essais - 1:
@@ -136,7 +137,13 @@ def weather_history(start: pd.Timestamp, end: pd.Timestamp, jours: int = 180, es
                       file=sys.stderr)
                 time.sleep(10 * (essai + 1))
         t = t_end + pd.Timedelta(days=1)
-    return pd.concat(parts)
+    recent = _weather_request(FORECAST, {"past_days": 14, "forecast_days": 1})
+    archive = pd.concat(parts).dropna()  # les derniers jours de l'archive sont vides
+    if archive.empty:
+        out = recent[recent.index >= start]
+    else:
+        out = pd.concat([archive, recent[recent.index > archive.index.max()]])
+    return out[out.index <= end + pd.Timedelta(days=1)]
 
 
 def weather_forecast() -> pd.DataFrame:
@@ -191,7 +198,7 @@ def update_history(fetch_prices: Callable[[pd.Timestamp, pd.Timestamp], pd.Serie
     prices = _merge(prices, _hourly(_fetch_chunked(fetch_prices, start_p, end)))
     _save_cache("prix", prices)
 
-    start_m = DEBUT_HISTORIQUE if meteo is None else meteo.index.max().normalize() - pd.Timedelta(days=5)
+    start_m = DEBUT_HISTORIQUE if meteo is None else meteo.index.max().normalize() - pd.Timedelta(days=10)
     meteo = _merge(meteo, weather_history(start_m, now.normalize() - pd.Timedelta(days=1)))
     _save_cache("meteo", meteo)
     return prices, meteo
