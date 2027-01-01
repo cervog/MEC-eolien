@@ -73,6 +73,7 @@ jobs:
           SOURCE: ${{ inputs.source_run != '' && 'precedent/bulletin.html' || '' }}
           SEND: ${{ inputs.send && '--send' || '' }}
           EDITION: ${{ inputs.edition || 'matin' }}
+          PREVISION_COMPARER: ${{ github.ref_name != 'main' && '1' || '' }}  # diagnostic hors main
         run: |
           if [ -n "$SOURCE" ]; then
             python -m bulletin --from-html "$SOURCE" --resume "$RESUME" --out bulletin.html --print $SEND

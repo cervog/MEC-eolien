@@ -260,7 +260,7 @@ def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd
 # --- Modèle ----------------------------------------------------------------------
 
 
-REFERENCE = "prix_dernier_ouvre"  # le modèle apprend l'écart à ce prix connu, pas le niveau absolu
+REFERENCE = None  # si renseigné, le modèle apprend l'écart à ce prix connu plutôt que le niveau absolu
 
 
 def _fit(X: pd.DataFrame, y: pd.Series) -> dict:
@@ -268,7 +268,8 @@ def _fit(X: pd.DataFrame, y: pd.Series) -> dict:
     (gaz, CO2) qu'un modèle sur le prix absolu ne sait pas extrapoler."""
     from sklearn.ensemble import HistGradientBoostingRegressor
 
-    y = y - X[REFERENCE]
+    if REFERENCE:
+        y = y - X[REFERENCE]
     models = {}
     for q in QUANTILES:
         m = HistGradientBoostingRegressor(loss="quantile", quantile=q, max_iter=400, learning_rate=0.05,
@@ -278,7 +279,7 @@ def _fit(X: pd.DataFrame, y: pd.Series) -> dict:
 
 
 def _predict(models: dict, X: pd.DataFrame) -> pd.DataFrame:
-    ref = X[REFERENCE].to_numpy()
+    ref = X[REFERENCE].to_numpy() if REFERENCE else 0.0
     out = pd.DataFrame({f"q{int(q * 100)}": models[q].predict(X) + ref for q in QUANTILES}, index=X.index)
     # Quantiles croissants même si les modèles se croisent localement.
     vals = np.sort(out.to_numpy(), axis=1)
@@ -289,7 +290,7 @@ def training_set(horizon: int, prices: pd.Series, meteo: pd.DataFrame, until: pd
     idx = prices.index[(prices.index >= DEBUT_HISTORIQUE + pd.Timedelta(days=10)) & (prices.index < until)]
     X = features(idx, horizon, prices, meteo)
     y = prices.reindex(idx)
-    ok = X[[REFERENCE, "prix_j0_base", "prix_j0_meme_heure", "temp_fr", "vent_fr", "vent_de"]].notna().all(axis=1) & y.notna()
+    ok = X[["prix_dernier_ouvre", "prix_7j_base", "prix_j0_base", "prix_j0_meme_heure", "temp_fr", "vent_fr", "vent_de"]].notna().all(axis=1) & y.notna()
     return X[ok], y[ok]
 
 
@@ -307,6 +308,22 @@ def backtest(horizon: int, prices: pd.Series, meteo: pd.DataFrame, last_day: pd.
     couverture = ((yt >= pred["q10"]) & (yt <= pred["q90"])).mean()
     return {"mae_horaire": float((pred["q50"] - yt).abs().mean()), "mae_base": float(base_err.mean()),
             "mae_base_naif": float(naive.mean()), "couverture": float(couverture), "jours": int(day.nunique())}
+
+
+def _comparer(horizon, prices, meteo, last_day) -> None:
+    """Diagnostic : précision de variantes du modèle sur plusieurs périodes de test (journal du run)."""
+    global REFERENCE, JOURS_TEST
+    sauve = REFERENCE, JOURS_TEST
+    try:
+        for jours in (60, 180):
+            for ref in (None, "prix_7j_base", "prix_j0_base", "prix_dernier_ouvre"):
+                REFERENCE, JOURS_TEST = ref, jours
+                p = backtest(horizon, prices, meteo, last_day)
+                print(f"[comparaison] J+{horizon} test {jours} j, référence {ref} : base {p['mae_base']:.1f} €, "
+                      f"horaire {p['mae_horaire']:.1f} €, naïf {p['mae_base_naif']:.1f} €, "
+                      f"couverture {p['couverture']:.0%}", file=sys.stderr)
+    finally:
+        REFERENCE, JOURS_TEST = sauve
 
 
 @dataclass
@@ -354,6 +371,8 @@ def forecast(fetch_prices: Callable, now: pd.Timestamp, horizon: int) -> PriceFo
         raise RuntimeError("prévisions météo incomplètes pour le jour prévu")
     fc = PriceForecast(day=target, horizon=horizon, hourly=_predict(models, Xt))
     fc.precision = backtest(horizon, prices, meteo, target - pd.Timedelta(days=horizon))
+    if os.environ.get("PREVISION_COMPARER"):
+        _comparer(horizon, prices, meteo, target - pd.Timedelta(days=horizon))
     fc.journal = log_forecast(fc, now)
     print(f"[prévision] J+{horizon} {target:%d/%m} : base {fc.base():.1f} €/MWh "
           f"(test {fc.precision['jours']} j : écart base {fc.precision['mae_base']:.1f} €, "
