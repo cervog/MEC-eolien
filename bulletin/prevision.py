@@ -118,8 +118,25 @@ def _weather_request(url: str, params: dict) -> pd.DataFrame:
     return df[df.index.notna()].dropna(how="all")
 
 
-def weather_history(start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
-    return _weather_request(HIST_FORECAST, {"start_date": f"{start:%Y-%m-%d}", "end_date": f"{end:%Y-%m-%d}"})
+def weather_history(start: pd.Timestamp, end: pd.Timestamp, jours: int = 180, essais: int = 3) -> pd.DataFrame:
+    """Prévisions météo archivées, par tranches de `jours` (une requête de plusieurs années expire)."""
+    parts = []
+    t = start.normalize()
+    while t <= end:
+        t_end = min(t + pd.Timedelta(days=jours - 1), end)
+        for essai in range(essais):
+            try:
+                parts.append(_weather_request(HIST_FORECAST, {"start_date": f"{t:%Y-%m-%d}",
+                                                              "end_date": f"{t_end:%Y-%m-%d}"}))
+                break
+            except Exception as exc:
+                if essai == essais - 1:
+                    raise
+                print(f"[prévision] météo {t:%d/%m/%Y}-{t_end:%d/%m/%Y} : {type(exc).__name__}, nouvel essai",
+                      file=sys.stderr)
+                time.sleep(10 * (essai + 1))
+        t = t_end + pd.Timedelta(days=1)
+    return pd.concat(parts)
 
 
 def weather_forecast() -> pd.DataFrame:
