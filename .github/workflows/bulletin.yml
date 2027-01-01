@@ -80,6 +80,13 @@ jobs:
           else
             python -m bulletin --edition "$EDITION" --attendre-prix 90 --resume "$RESUME" --out bulletin.html --print $SEND
           fi
+      - name: Données du modèle (diagnostic, hors main)
+        if: always() && github.ref_name != 'main' && inputs.source_run == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: prevision-cache
+          path: .cache/prevision
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: always()
         with:
