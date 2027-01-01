@@ -232,7 +232,6 @@ def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd
     X = pd.DataFrame(index=idx)
     X["heure"] = idx.hour
     X["jour_semaine"] = idx.dayofweek
-    X["jour_annee"] = idx.dayofyear
     X["ferie"] = [d.date() in fer for d in day]
     X["treve_noel"] = [_treve(d) for d in day]
     # Dernier jour ouvré connu : la référence de niveau la plus fiable après un week-end ou un férié.
@@ -272,8 +271,9 @@ def _fit(X: pd.DataFrame, y: pd.Series) -> dict:
         y = y - X[REFERENCE]
     models = {}
     for q in QUANTILES:
-        m = HistGradientBoostingRegressor(loss="quantile", quantile=q, max_iter=400, learning_rate=0.05,
-                                          max_leaf_nodes=31, min_samples_leaf=40, random_state=0)
+        m = HistGradientBoostingRegressor(loss="quantile", quantile=q, max_iter=300, learning_rate=0.05,
+                                          max_leaf_nodes=15, min_samples_leaf=200, l2_regularization=1.0,
+                                          random_state=0)
         models[q] = m.fit(X, y)
     return models
 
