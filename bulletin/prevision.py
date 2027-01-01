@@ -324,23 +324,38 @@ def backtest(horizon: int, prices: pd.Series, meteo: pd.DataFrame, last_day: pd.
     models = _fit(X[train], y[train])
     pred = _predict(models, X[~train])
     yt = y[~train]
-    # Calibrage de la fourchette : facteur d'élargissement pour que 80 % des prix du test y tombent.
+    # Calibrage des fourchettes : facteur d'élargissement pour que 80 % des prix du test y tombent,
+    # heure par heure d'une part, en moyenne journalière (base, pointe) d'autre part.
     bas, haut = pred["q50"] - pred["q10"], pred["q90"] - pred["q50"]
-    facteur = 1.0
-    for k in np.arange(1.0, 6.01, 0.05):
-        if ((yt >= pred["q50"] - k * bas) & (yt <= pred["q50"] + k * haut)).mean() >= 0.8:
-            facteur = float(k)
-            break
-    else:
-        facteur = 6.0
+    facteur = _facteur(yt, pred)
     day = yt.index.normalize()
+    pointe = yt.index.hour.isin(range(8, 20))
+    facteur_base = _facteur(yt.groupby(day).mean(), pred.groupby(day).mean())
+    facteur_pointe = _facteur(yt[pointe].groupby(day[pointe]).mean(), pred[pointe].groupby(day[pointe]).mean())
     base_err = (pred["q50"].groupby(day).mean() - yt.groupby(day).mean()).abs()
     naive = (X.loc[~train, "prix_j0_base"].groupby(day).mean() - yt.groupby(day).mean()).abs()
     couverture = ((yt >= pred["q10"]) & (yt <= pred["q90"])).mean()
     return {"mae_horaire": float((pred["q50"] - yt).abs().mean()), "mae_base": float(base_err.mean()),
             "mae_base_naif": float(naive.mean()), "couverture_brute": float(couverture), "facteur_fourchette": facteur,
+            "facteur_base": facteur_base, "facteur_pointe": facteur_pointe,
             "couverture": float(((yt >= pred["q50"] - facteur * bas) & (yt <= pred["q50"] + facteur * haut)).mean()),
             "jours": int(day.nunique())}
+
+
+def _facteur(y: pd.Series, pred: pd.DataFrame, cible: float = 0.8) -> float:
+    """Plus petit facteur d'élargissement de [q10, q90] autour de q50 couvrant `cible` des valeurs."""
+    bas, haut = pred["q50"] - pred["q10"], pred["q90"] - pred["q50"]
+    for k in np.arange(0.5, 6.01, 0.05):
+        if ((y >= pred["q50"] - k * bas) & (y <= pred["q50"] + k * haut)).mean() >= cible:
+            return float(k)
+    return 6.0
+
+
+def _elargir(pred: pd.DataFrame, k: float) -> pd.DataFrame:
+    out = pred.copy()
+    out["q10"] = pred["q50"] - k * (pred["q50"] - pred["q10"])
+    out["q90"] = pred["q50"] + k * (pred["q90"] - pred["q50"])
+    return out
 
 
 def _comparer(horizon, prices, meteo, last_day, prices_de=None) -> None:
@@ -380,13 +395,22 @@ class PriceForecast:
     hourly: pd.DataFrame  # colonnes q10, q50, q90, index horaire
     precision: dict = field(default_factory=dict)
     journal: Optional[pd.DataFrame] = None  # prévisions passées (cf. log_forecast)
+    # Fourchettes des moyennes journalières, calibrées à part : les écarts horaires se compensent
+    # en partie sur la journée, la fourchette de la base est donc plus étroite que la moyenne des
+    # fourchettes horaires.
+    fourchettes: dict = field(default_factory=dict)  # {"base": (q10, q90), "pointe": (q10, q90)}
+
+    def _moyenne(self, nom: str, heures, col: str) -> float:
+        if col != "q50" and nom in self.fourchettes:
+            return float(self.fourchettes[nom][0 if col == "q10" else 1])
+        h = self.hourly[self.hourly.index.hour.isin(heures)]
+        return float(h[col].mean())
 
     def base(self, col: str = "q50") -> float:
-        return float(self.hourly[col].mean())
+        return self._moyenne("base", range(24), col)
 
     def peak(self, col: str = "q50") -> float:
-        h = self.hourly[self.hourly.index.hour.isin(range(8, 20))]
-        return float(h[col].mean())
+        return self._moyenne("pointe", range(8, 20), col)
 
 
 def log_forecast(fc: PriceForecast, now: pd.Timestamp) -> pd.DataFrame:
@@ -416,12 +440,15 @@ def forecast(fetch_prices: Callable, now: pd.Timestamp, horizon: int) -> PriceFo
     Xt = features(idx, horizon, prices, meteo, prices_de)
     if Xt[["temp_fr", "vent_fr", "vent_de"]].isna().any().any():
         raise RuntimeError("prévisions météo incomplètes pour le jour prévu")
-    hourly = _predict(models, Xt)
+    brut = _predict(models, Xt)
     precision = backtest(horizon, prices, meteo, target - pd.Timedelta(days=horizon), prices_de)
     k = precision["facteur_fourchette"]
-    hourly["q10"] = hourly["q50"] - k * (hourly["q50"] - hourly["q10"])
-    hourly["q90"] = hourly["q50"] + k * (hourly["q90"] - hourly["q50"])
-    fc = PriceForecast(day=target, horizon=horizon, hourly=hourly, precision=precision)
+    fourchettes = {}
+    for nom, heures in (("base", range(24)), ("pointe", range(8, 20))):
+        m = _elargir(brut[brut.index.hour.isin(heures)].mean().to_frame().T, precision[f"facteur_{nom}"])
+        fourchettes[nom] = (float(m["q10"].iloc[0]), float(m["q90"].iloc[0]))
+    fc = PriceForecast(day=target, horizon=horizon, hourly=_elargir(brut, k), precision=precision,
+                       fourchettes=fourchettes)
     if os.environ.get("PREVISION_COMPARER"):
         _comparer(horizon, prices, meteo, target - pd.Timedelta(days=horizon), prices_de)
     fc.journal = log_forecast(fc, now)
