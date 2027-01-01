@@ -430,18 +430,23 @@ def forecast(fetch_prices: Callable, now: pd.Timestamp, horizon: int) -> PriceFo
     prices, meteo_hist, prices_de = update_history(fetch_prices, now)
     meteo = _merge(meteo_hist, weather_forecast())
     target = now.normalize() + pd.Timedelta(days=horizon)
-    last_known = prices.index.max().normalize()
-    if last_known < target - pd.Timedelta(days=horizon):
+    # Écart entre le jour prévu et le dernier jour complet connu : 1 jour le matin, et 1 jour aussi
+    # à 13h une fois les prix du lendemain publiés (le modèle repart alors de ces prix-là).
+    heures = prices.groupby(prices.index.normalize()).count()
+    complets = heures[(heures >= 23) & (heures.index < target)].index
+    if complets.empty or complets.max() < target - pd.Timedelta(days=horizon):
         raise RuntimeError(f"prix du {target - pd.Timedelta(days=horizon):%d/%m} indisponibles")
+    ecart = (target - complets.max()).days
+    prices = prices[prices.index < complets.max() + pd.Timedelta(days=1)]
 
-    X, y = training_set(horizon, prices, meteo, target, prices_de)
+    X, y = training_set(ecart, prices, meteo, target, prices_de)
     models = _fit(X, y)
     idx = pd.date_range(target, target + pd.Timedelta(days=1), freq="h", tz=TZ, inclusive="left")
-    Xt = features(idx, horizon, prices, meteo, prices_de)
+    Xt = features(idx, ecart, prices, meteo, prices_de)
     if Xt[["temp_fr", "vent_fr", "vent_de"]].isna().any().any():
         raise RuntimeError("prévisions météo incomplètes pour le jour prévu")
     brut = _predict(models, Xt)
-    precision = backtest(horizon, prices, meteo, target - pd.Timedelta(days=horizon), prices_de)
+    precision = backtest(ecart, prices, meteo, target - pd.Timedelta(days=ecart), prices_de)
     k = precision["facteur_fourchette"]
     fourchettes = {}
     for nom, heures in (("base", range(24)), ("pointe", range(8, 20))):
@@ -450,9 +455,9 @@ def forecast(fetch_prices: Callable, now: pd.Timestamp, horizon: int) -> PriceFo
     fc = PriceForecast(day=target, horizon=horizon, hourly=_elargir(brut, k), precision=precision,
                        fourchettes=fourchettes)
     if os.environ.get("PREVISION_COMPARER"):
-        _comparer(horizon, prices, meteo, target - pd.Timedelta(days=horizon), prices_de)
+        _comparer(ecart, prices, meteo, target - pd.Timedelta(days=ecart), prices_de)
     fc.journal = log_forecast(fc, now)
-    print(f"[prévision] J+{horizon} {target:%d/%m} : base {fc.base():.1f} €/MWh "
+    print(f"[prévision] J+{horizon} {target:%d/%m} (dernier prix connu : {complets.max():%d/%m}) : base {fc.base():.1f} €/MWh "
           f"[{fc.base('q10'):.0f}-{fc.base('q90'):.0f}] (test {precision['jours']} j : écart base "
           f"{precision['mae_base']:.1f} €, naïf {precision['mae_base_naif']:.1f} €, facteur fourchette {k:.2f})",
           file=sys.stderr)

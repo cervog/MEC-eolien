@@ -101,3 +101,13 @@ def test_telechargement_par_tranches(monkeypatch):
     out = pv._fetch_chunked(fetch, start, start + pd.Timedelta(days=200))
     assert len(appels) == 4  # 3 tranches + 1 réessai
     assert out.index.min() == start
+
+
+def test_j2_repart_des_prix_du_lendemain(synthetique):
+    """À 13h, les prix de J+1 sont publiés : la prévision J+2 s'appuie sur eux (écart d'un jour)."""
+    prices, _ = synthetique
+    known = lambda s, e, zone="FR": prices[(prices.index >= s) & (prices.index < min(e, NOW.normalize() + pd.Timedelta(days=2)))]
+    fc = pv.forecast(known, NOW, horizon=2)
+    assert fc.day == NOW.normalize() + pd.Timedelta(days=2)
+    assert len(fc.hourly) == 24
+    assert fc.base("q10") <= fc.base() <= fc.base("q90")
