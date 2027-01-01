@@ -250,9 +250,13 @@ def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd
     m = meteo.reindex(idx)
     for col in POINTS:
         X[col] = m[col].to_numpy()
-    X["temp_fr_jour"] = m["temp_fr"].groupby(day).transform("mean").to_numpy()
-    X["vent_fr_jour"] = m["vent_fr"].groupby(day).transform("mean").to_numpy()
-    X["vent_de_jour"] = m["vent_de"].groupby(day).transform("mean").to_numpy()
+    # Météo journalière du jour prévu et du dernier jour dont le prix est connu, et leur écart :
+    # c'est le changement de vent ou de température qui explique l'écart au dernier prix connu.
+    meteo_jour = meteo.groupby(meteo.index.normalize()).mean()
+    for col in POINTS:
+        X[f"{col}_jour"] = meteo_jour[col].reindex(day).to_numpy()
+        X[f"{col}_j0"] = meteo_jour[col].reindex(d0).to_numpy()
+        X[f"delta_{col}"] = X[f"{col}_jour"] - X[f"{col}_j0"]
     return X.astype(float)
 
 
