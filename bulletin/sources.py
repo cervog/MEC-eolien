@@ -136,7 +136,7 @@ def _complement_queries(client, now: pd.Timestamp, edition: str = "matin") -> di
             "Prix des voisins": ("neighbour_prices", lambda: _per_zone(VOISINS_PRIX, lambda z: client.query_day_ahead_prices(
                 z, start=today - day, end=today + 2 * day))),
             "Prévision des prix": ("prevision", lambda: prevision.forecast(
-                lambda start, end: client.query_day_ahead_prices(ZONE, start=start, end=end),
+                lambda start, end, zone: client.query_day_ahead_prices(zone, start=start, end=end),
                 now, horizon=2 if edition == "midi" else 1)),
         })
     return queries

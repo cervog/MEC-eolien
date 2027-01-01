@@ -47,7 +47,8 @@ def synthetique(monkeypatch, tmp_path):
         else meteo[(meteo.index >= NOW.normalize() - pd.Timedelta(days=14)) & (meteo.index < NOW.normalize() + pd.Timedelta(days=1))]
     monkeypatch.setattr(pv, "_weather_request", archive)
     monkeypatch.setattr(pv, "weather_forecast", lambda: meteo[meteo.index >= NOW.normalize() - pd.Timedelta(days=3)])
-    known = lambda s, e: prices[(prices.index >= s) & (prices.index < min(e, NOW.normalize() + pd.Timedelta(days=1)))]
+    known = lambda s, e, zone="FR": (prices + (5 if zone != "FR" else 0))[
+        (prices.index >= s) & (prices.index < min(e, NOW.normalize() + pd.Timedelta(days=1)))]
     return prices, known
 
 
@@ -61,6 +62,7 @@ def test_prevision_bout_en_bout(synthetique):
     assert fc.precision["mae_base"] < fc.precision["mae_base_naif"] + 5
     # Le journal est gardé dans le cache et relu au run suivant.
     assert (pv.CACHE_DIR / "journal.pkl").exists() and (pv.CACHE_DIR / "prix.pkl").exists()
+    assert (pv.CACHE_DIR / "prix_de.pkl").exists()
     fc2 = pv.forecast(known, NOW, horizon=1)
     assert len(fc2.journal) == 1
 

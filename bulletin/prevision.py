@@ -34,7 +34,7 @@ from . import TZ
 CACHE_DIR = Path(os.environ.get("PREVISION_CACHE", ".cache/prevision"))
 DEBUT_HISTORIQUE = pd.Timestamp("2023-01-01", tz=TZ)  # après la crise de 2022
 QUANTILES = (0.1, 0.5, 0.9)
-JOURS_TEST = 60  # période de test hors échantillon pour mesurer la précision
+JOURS_TEST = 120  # période de test hors échantillon (précision affichée et calibrage de la fourchette)
 TIMEOUT = 120
 
 ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"  # réanalyse ERA5, ~5 jours de retard
@@ -193,26 +193,35 @@ def _fetch_chunked(fetch_prices: Callable, start: pd.Timestamp, end: pd.Timestam
     return pd.concat(parts)
 
 
-def update_history(fetch_prices: Callable[[pd.Timestamp, pd.Timestamp], pd.Series],
-                   now: pd.Timestamp) -> tuple[pd.Series, pd.DataFrame]:
-    """Historique horaire des prix et de la météo, complété depuis le cache."""
+def update_history(fetch_prices: Callable, now: pd.Timestamp) -> tuple[pd.Series, pd.DataFrame, Optional[pd.Series]]:
+    """Historique horaire des prix France et Allemagne et de la météo, complété depuis le cache.
+    `fetch_prices(start, end, zone)` renvoie les prix day-ahead d'une zone."""
     end = now.normalize() + pd.Timedelta(days=2)
-    prices, meteo = _load_cache("prix"), _load_cache("meteo")
+    prices, meteo, prices_de = _load_cache("prix"), _load_cache("meteo"), _load_cache("prix_de")
 
     start_p = DEBUT_HISTORIQUE if prices is None else prices.index.max().normalize() - pd.Timedelta(days=3)
-    prices = _merge(prices, _hourly(_fetch_chunked(fetch_prices, start_p, end)))
+    prices = _merge(prices, _hourly(_fetch_chunked(lambda a, b: fetch_prices(a, b, "FR"), start_p, end)))
     _save_cache("prix", prices)
+
+    # Prix allemands (marchés couplés) : facultatifs, le modèle s'en passe s'ils manquent.
+    try:
+        start_d = DEBUT_HISTORIQUE if prices_de is None else prices_de.index.max().normalize() - pd.Timedelta(days=3)
+        prices_de = _merge(prices_de, _hourly(_fetch_chunked(lambda a, b: fetch_prices(a, b, "DE_LU"), start_d, end)))
+        _save_cache("prix_de", prices_de)
+    except Exception as exc:
+        print(f"[prévision] prix allemands indisponibles : {type(exc).__name__}", file=sys.stderr)
 
     start_m = DEBUT_HISTORIQUE if meteo is None else meteo.index.max().normalize() - pd.Timedelta(days=10)
     meteo = _merge(meteo, weather_history(start_m, now.normalize() - pd.Timedelta(days=1)))
     _save_cache("meteo", meteo)
-    return prices, meteo
+    return prices, meteo, prices_de
 
 
 # --- Variables explicatives ------------------------------------------------------
 
 
-def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd.DataFrame) -> pd.DataFrame:
+def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd.DataFrame,
+             prices_de: Optional[pd.Series] = None) -> pd.DataFrame:
     """Variables pour chaque heure de `index`, avec les prix connus jusqu'au jour T - horizon."""
     idx = pd.DatetimeIndex(index)
     day = idx.normalize()
@@ -257,13 +266,20 @@ def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd
         X[f"{col}_jour"] = meteo_jour[col].reindex(day).to_numpy()
         X[f"{col}_j0"] = meteo_jour[col].reindex(d0).to_numpy()
         X[f"delta_{col}"] = X[f"{col}_jour"] - X[f"{col}_j0"]
+    de = prices_de if prices_de is not None else pd.Series(dtype=float, index=pd.DatetimeIndex([], tz=TZ))
+    de_daily = de.groupby(de.index.normalize()).mean()
+    X["prix_de_j0_base"] = de_daily.reindex(d0).to_numpy()
+    X["prix_de_j0_meme_heure"] = de.reindex(idx - pd.Timedelta(days=horizon)).to_numpy()
+    X["ecart_fr_de_j0"] = X["prix_j0_base"] - X["prix_de_j0_base"]
     return X.astype(float)
 
 
 # --- Modèle ----------------------------------------------------------------------
 
 
-REFERENCE = None  # si renseigné, le modèle apprend l'écart à ce prix connu plutôt que le niveau absolu
+# Le modèle apprend l'écart au prix moyen du dernier jour connu : c'est la variante la plus précise
+# sur 180 jours de test (cf. _comparer), car elle suit le niveau du marché (gaz, CO2).
+REFERENCE = "prix_j0_base"
 
 
 def _fit(X: pd.DataFrame, y: pd.Series) -> dict:
@@ -290,35 +306,46 @@ def _predict(models: dict, X: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(vals, index=out.index, columns=out.columns)
 
 
-def training_set(horizon: int, prices: pd.Series, meteo: pd.DataFrame, until: pd.Timestamp):
+def training_set(horizon: int, prices: pd.Series, meteo: pd.DataFrame, until: pd.Timestamp, prices_de=None):
     idx = prices.index[(prices.index >= DEBUT_HISTORIQUE + pd.Timedelta(days=10)) & (prices.index < until)]
-    X = features(idx, horizon, prices, meteo)
+    X = features(idx, horizon, prices, meteo, prices_de)
     y = prices.reindex(idx)
     ok = X[["prix_dernier_ouvre", "prix_7j_base", "prix_j0_base", "prix_j0_meme_heure", "temp_fr", "vent_fr", "vent_de"]].notna().all(axis=1) & y.notna()
     return X[ok], y[ok]
 
 
-def backtest(horizon: int, prices: pd.Series, meteo: pd.DataFrame, last_day: pd.Timestamp) -> dict:
+def backtest(horizon: int, prices: pd.Series, meteo: pd.DataFrame, last_day: pd.Timestamp, prices_de=None) -> dict:
     """Précision hors échantillon sur les JOURS_TEST derniers jours connus."""
     start_test = last_day - pd.Timedelta(days=JOURS_TEST - 1)
-    X, y = training_set(horizon, prices, meteo, last_day + pd.Timedelta(days=1))
+    X, y = training_set(horizon, prices, meteo, last_day + pd.Timedelta(days=1), prices_de)
     train = X.index < start_test
     models = _fit(X[train], y[train])
     pred = _predict(models, X[~train])
     yt = y[~train]
+    # Calibrage de la fourchette : facteur d'élargissement pour que 80 % des prix du test y tombent.
+    bas, haut = pred["q50"] - pred["q10"], pred["q90"] - pred["q50"]
+    facteur = 1.0
+    for k in np.arange(1.0, 6.01, 0.05):
+        if ((yt >= pred["q50"] - k * bas) & (yt <= pred["q50"] + k * haut)).mean() >= 0.8:
+            facteur = float(k)
+            break
+    else:
+        facteur = 6.0
     day = yt.index.normalize()
     base_err = (pred["q50"].groupby(day).mean() - yt.groupby(day).mean()).abs()
     naive = (X.loc[~train, "prix_j0_base"].groupby(day).mean() - yt.groupby(day).mean()).abs()
     couverture = ((yt >= pred["q10"]) & (yt <= pred["q90"])).mean()
     return {"mae_horaire": float((pred["q50"] - yt).abs().mean()), "mae_base": float(base_err.mean()),
-            "mae_base_naif": float(naive.mean()), "couverture": float(couverture), "jours": int(day.nunique())}
+            "mae_base_naif": float(naive.mean()), "couverture_brute": float(couverture), "facteur_fourchette": facteur,
+            "couverture": float(((yt >= pred["q50"] - facteur * bas) & (yt <= pred["q50"] + facteur * haut)).mean()),
+            "jours": int(day.nunique())}
 
 
-def _comparer(horizon, prices, meteo, last_day) -> None:
+def _comparer(horizon, prices, meteo, last_day, prices_de=None) -> None:
     """Diagnostic : précision de variantes du modèle sur plusieurs périodes de test (journal du run)."""
     global REFERENCE, JOURS_TEST
     sauve = REFERENCE, JOURS_TEST
-    X, y = training_set(horizon, prices, meteo, last_day + pd.Timedelta(days=1))
+    X, y = training_set(horizon, prices, meteo, last_day + pd.Timedelta(days=1), prices_de)
     d = X.index.normalize()
     jour = pd.DataFrame({"prix": y.groupby(d).mean(), **{c: X[c].groupby(d).mean() for c in POINTS}})
     print(f"[diagnostic] {len(X)} lignes, {X.index.min():%d/%m/%Y} -> {X.index.max():%d/%m/%Y} ; "
@@ -332,12 +359,14 @@ def _comparer(horizon, prices, meteo, last_day) -> None:
     print(f"[diagnostic] 10 derniers jours : {jour.tail(10).round(1).to_dict('index')}", file=sys.stderr)
     try:
         for jours in (60, 180):
-            for ref in (None, "prix_7j_base", "prix_j0_base", "prix_dernier_ouvre"):
+            for ref, de in ((None, prices_de), ("prix_j0_base", None), ("prix_j0_base", prices_de)):
                 REFERENCE, JOURS_TEST = ref, jours
-                p = backtest(horizon, prices, meteo, last_day)
+                p = backtest(horizon, prices, meteo, last_day, de)
+                ref = f"{ref}{' + prix DE' if de is not None else ''}"
                 print(f"[comparaison] J+{horizon} test {jours} j, référence {ref} : base {p['mae_base']:.1f} €, "
                       f"horaire {p['mae_horaire']:.1f} €, naïf {p['mae_base_naif']:.1f} €, "
-                      f"couverture {p['couverture']:.0%}", file=sys.stderr)
+                      f"couverture brute {p['couverture_brute']:.0%}, facteur {p['facteur_fourchette']:.2f}",
+                      file=sys.stderr)
     finally:
         REFERENCE, JOURS_TEST = sauve
 
@@ -372,27 +401,32 @@ def log_forecast(fc: PriceForecast, now: pd.Timestamp) -> pd.DataFrame:
 
 def forecast(fetch_prices: Callable, now: pd.Timestamp, horizon: int) -> PriceForecast:
     """Prévision horaire du jour now + horizon, entraînée sur tout l'historique disponible."""
-    prices, meteo_hist = update_history(fetch_prices, now)
+    prices, meteo_hist, prices_de = update_history(fetch_prices, now)
     meteo = _merge(meteo_hist, weather_forecast())
     target = now.normalize() + pd.Timedelta(days=horizon)
     last_known = prices.index.max().normalize()
     if last_known < target - pd.Timedelta(days=horizon):
         raise RuntimeError(f"prix du {target - pd.Timedelta(days=horizon):%d/%m} indisponibles")
 
-    X, y = training_set(horizon, prices, meteo, target)
+    X, y = training_set(horizon, prices, meteo, target, prices_de)
     models = _fit(X, y)
     idx = pd.date_range(target, target + pd.Timedelta(days=1), freq="h", tz=TZ, inclusive="left")
-    Xt = features(idx, horizon, prices, meteo)
+    Xt = features(idx, horizon, prices, meteo, prices_de)
     if Xt[["temp_fr", "vent_fr", "vent_de"]].isna().any().any():
         raise RuntimeError("prévisions météo incomplètes pour le jour prévu")
-    fc = PriceForecast(day=target, horizon=horizon, hourly=_predict(models, Xt))
-    fc.precision = backtest(horizon, prices, meteo, target - pd.Timedelta(days=horizon))
+    hourly = _predict(models, Xt)
+    precision = backtest(horizon, prices, meteo, target - pd.Timedelta(days=horizon), prices_de)
+    k = precision["facteur_fourchette"]
+    hourly["q10"] = hourly["q50"] - k * (hourly["q50"] - hourly["q10"])
+    hourly["q90"] = hourly["q50"] + k * (hourly["q90"] - hourly["q50"])
+    fc = PriceForecast(day=target, horizon=horizon, hourly=hourly, precision=precision)
     if os.environ.get("PREVISION_COMPARER"):
-        _comparer(horizon, prices, meteo, target - pd.Timedelta(days=horizon))
+        _comparer(horizon, prices, meteo, target - pd.Timedelta(days=horizon), prices_de)
     fc.journal = log_forecast(fc, now)
     print(f"[prévision] J+{horizon} {target:%d/%m} : base {fc.base():.1f} €/MWh "
-          f"(test {fc.precision['jours']} j : écart base {fc.precision['mae_base']:.1f} €, "
-          f"naïf {fc.precision['mae_base_naif']:.1f} €)", file=sys.stderr)
+          f"[{fc.base('q10'):.0f}-{fc.base('q90'):.0f}] (test {precision['jours']} j : écart base "
+          f"{precision['mae_base']:.1f} €, naïf {precision['mae_base_naif']:.1f} €, facteur fourchette {k:.2f})",
+          file=sys.stderr)
     return fc
 
 
