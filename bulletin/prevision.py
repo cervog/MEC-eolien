@@ -87,6 +87,11 @@ def jours_feries(annee: int) -> set:
     return {pd.Timestamp(year=annee, month=m, day=j).date() for m, j in fixes} | {d.date() for d in mobiles}
 
 
+def _treve(d) -> bool:
+    """Trêve des confiseurs : du 24 décembre au 1er janvier."""
+    return (d.month == 12 and d.day >= 24) or (d.month == 1 and d.day <= 1)
+
+
 # --- Données -----------------------------------------------------------------------
 
 
@@ -217,7 +222,7 @@ def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd
     daily_peak = daily_peak.groupby(daily_peak.index.normalize()).mean()
     roll7 = daily.rolling(7, min_periods=5).mean()
     fer = set()
-    for an in set(idx.year):
+    for an in set(idx.year) | set(prices.index.year):
         fer |= jours_feries(an)
 
     def same_hour(offset_days):
@@ -229,7 +234,14 @@ def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd
     X["jour_semaine"] = idx.dayofweek
     X["jour_annee"] = idx.dayofyear
     X["ferie"] = [d.date() in fer for d in day]
-    X["treve_noel"] = [(d.month == 12 and d.day >= 24) or (d.month == 1 and d.day <= 1) for d in day]
+    X["treve_noel"] = [_treve(d) for d in day]
+    # Dernier jour ouvré connu : la référence de niveau la plus fiable après un week-end ou un férié.
+    ouvre = daily[[(d.dayofweek < 5) and (d.date() not in fer) and not _treve(d) for d in daily.index]]
+    all_days = pd.date_range(daily.index.min(), max(daily.index.max(), d0.max()), freq="D", tz=TZ)
+    ouvre_ffill = ouvre.reindex(all_days).ffill()
+    X["prix_dernier_ouvre"] = ouvre_ffill.reindex(d0).to_numpy()
+    X["ferie_j0"] = [d.date() in fer for d in d0]
+    X["treve_noel_j0"] = [_treve(d) for d in d0]
     X["prix_j0_base"] = daily.reindex(d0).to_numpy()
     X["prix_j0_pointe"] = daily_peak.reindex(d0).to_numpy()
     X["prix_j0_meme_heure"] = same_hour(horizon)
