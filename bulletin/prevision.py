@@ -260,9 +260,15 @@ def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd
 # --- Modèle ----------------------------------------------------------------------
 
 
+REFERENCE = "prix_dernier_ouvre"  # le modèle apprend l'écart à ce prix connu, pas le niveau absolu
+
+
 def _fit(X: pd.DataFrame, y: pd.Series) -> dict:
+    """Modèles quantiles sur l'écart au prix de référence : suit les changements de niveau
+    (gaz, CO2) qu'un modèle sur le prix absolu ne sait pas extrapoler."""
     from sklearn.ensemble import HistGradientBoostingRegressor
 
+    y = y - X[REFERENCE]
     models = {}
     for q in QUANTILES:
         m = HistGradientBoostingRegressor(loss="quantile", quantile=q, max_iter=400, learning_rate=0.05,
@@ -272,7 +278,8 @@ def _fit(X: pd.DataFrame, y: pd.Series) -> dict:
 
 
 def _predict(models: dict, X: pd.DataFrame) -> pd.DataFrame:
-    out = pd.DataFrame({f"q{int(q * 100)}": models[q].predict(X) for q in QUANTILES}, index=X.index)
+    ref = X[REFERENCE].to_numpy()
+    out = pd.DataFrame({f"q{int(q * 100)}": models[q].predict(X) + ref for q in QUANTILES}, index=X.index)
     # Quantiles croissants même si les modèles se croisent localement.
     vals = np.sort(out.to_numpy(), axis=1)
     return pd.DataFrame(vals, index=out.index, columns=out.columns)
@@ -282,7 +289,7 @@ def training_set(horizon: int, prices: pd.Series, meteo: pd.DataFrame, until: pd
     idx = prices.index[(prices.index >= DEBUT_HISTORIQUE + pd.Timedelta(days=10)) & (prices.index < until)]
     X = features(idx, horizon, prices, meteo)
     y = prices.reindex(idx)
-    ok = X[["prix_j0_base", "prix_j0_meme_heure", "temp_fr", "vent_fr", "vent_de"]].notna().all(axis=1) & y.notna()
+    ok = X[[REFERENCE, "prix_j0_base", "prix_j0_meme_heure", "temp_fr", "vent_fr", "vent_de"]].notna().all(axis=1) & y.notna()
     return X[ok], y[ok]
 
 
