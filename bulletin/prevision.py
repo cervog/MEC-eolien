@@ -101,18 +101,30 @@ def _hourly(series: pd.Series) -> pd.Series:
     return s.resample("h").mean().dropna()
 
 
+def _get_retry(url: str, params: dict, essais: int = 4, timeout: int = 60):
+    """GET JSON avec réessais : Open-Meteo répond parfois très lentement depuis GitHub."""
+    for essai in range(essais):
+        try:
+            resp = requests.get(url, params=params, timeout=timeout)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            if essai == essais - 1:
+                raise
+            print(f"[prévision] {url.split('/')[2]} : {type(exc).__name__}, nouvel essai", file=sys.stderr)
+            time.sleep(5 * (essai + 1))
+
+
 def _weather_request(url: str, params: dict) -> pd.DataFrame:
     """Une colonne par groupe de points (moyenne pondérée), au pas horaire, heure de Paris."""
     cols = {}
     for groupe, points in POINTS.items():
         var = VARIABLES[groupe]
-        resp = requests.get(url, params={
+        payload = _get_retry(url, {
             **params, "hourly": var, "timezone": TZ,
             "latitude": ",".join(str(p[0]) for p in points.values()),
             "longitude": ",".join(str(p[1]) for p in points.values()),
-        }, timeout=TIMEOUT)
-        resp.raise_for_status()
-        payload = resp.json()
+        })
         payload = payload if isinstance(payload, list) else [payload]
         poids = [p[2] for p in points.values()]
         series = [pd.Series(loc["hourly"][var], index=pd.to_datetime(loc["hourly"]["time"]), dtype=float) * w
@@ -123,24 +135,14 @@ def _weather_request(url: str, params: dict) -> pd.DataFrame:
     return df[df.index.notna()].dropna(how="all")
 
 
-def weather_history(start: pd.Timestamp, end: pd.Timestamp, jours: int = 366, essais: int = 3) -> pd.DataFrame:
+def weather_history(start: pd.Timestamp, end: pd.Timestamp, jours: int = 366) -> pd.DataFrame:
     """Météo observée (réanalyse ERA5) par tranches de `jours`, puis les derniers jours
     (que la réanalyse ne couvre pas encore) d'après l'API de prévision."""
     parts = []
     t = start.normalize()
     while t <= end:
         t_end = min(t + pd.Timedelta(days=jours - 1), end)
-        for essai in range(essais):
-            try:
-                parts.append(_weather_request(ARCHIVE, {"start_date": f"{t:%Y-%m-%d}",
-                                                        "end_date": f"{t_end:%Y-%m-%d}"}))
-                break
-            except Exception as exc:
-                if essai == essais - 1:
-                    raise
-                print(f"[prévision] météo {t:%d/%m/%Y}-{t_end:%d/%m/%Y} : {type(exc).__name__}, nouvel essai",
-                      file=sys.stderr)
-                time.sleep(10 * (essai + 1))
+        parts.append(_weather_request(ARCHIVE, {"start_date": f"{t:%Y-%m-%d}", "end_date": f"{t_end:%Y-%m-%d}"}))
         t = t_end + pd.Timedelta(days=1)
     recent = _weather_request(FORECAST, {"past_days": 14, "forecast_days": 1})
     archive = pd.concat(parts).dropna()  # les derniers jours de l'archive sont vides
