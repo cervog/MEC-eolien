@@ -63,7 +63,7 @@ def main(argv=None) -> int:
     else:
         from .sources import fetch
 
-        data = fetch(entsoe_token(), now)
+        data = fetch(entsoe_token(), now, args.edition)
 
     ctx = build_context(data, args.edition)
     if args.edition == "midi" and ctx["lendemain"] is None:

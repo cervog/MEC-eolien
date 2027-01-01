@@ -35,6 +35,7 @@ class MarketData:
     flows: Optional[pd.DataFrame] = None  # MW, flux physiques nets par frontière J-1 (+ = export)
     neighbour_prices: Optional[dict] = None  # zone -> série de prix day-ahead (€/MWh)
     weather: Optional[pd.DataFrame] = None  # température France par jour (cf. weather.py)
+    prevision: Optional[object] = None  # prevision.PriceForecast : prix prévus J+1 (matin) ou J+2 (midi)
     errors: dict[str, str] = field(default_factory=dict)
     sources: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
@@ -116,9 +117,10 @@ def _load(client, today, day) -> pd.DataFrame:
     return pd.DataFrame(frame)
 
 
-def _complement_queries(client, now: pd.Timestamp) -> dict:
+def _complement_queries(client, now: pd.Timestamp, edition: str = "matin") -> dict:
     """Données complémentaires : nom -> (attribut, requête). Échecs tolérés, pas de secours."""
     from .weather import fetch_weather
+    from . import prevision
 
     today = now.normalize()
     day = pd.Timedelta(days=1)
@@ -133,11 +135,14 @@ def _complement_queries(client, now: pd.Timestamp) -> dict:
             "Échanges aux frontières": ("flows", lambda: _net_flows(client, today - day, today)),
             "Prix des voisins": ("neighbour_prices", lambda: _per_zone(VOISINS_PRIX, lambda z: client.query_day_ahead_prices(
                 z, start=today - day, end=today + 2 * day))),
+            "Prévision des prix": ("prevision", lambda: prevision.forecast(
+                lambda start, end: client.query_day_ahead_prices(ZONE, start=start, end=end),
+                now, horizon=2 if edition == "midi" else 1)),
         })
     return queries
 
 
-def fetch(token: Optional[str], now: pd.Timestamp) -> MarketData:
+def fetch(token: Optional[str], now: pd.Timestamp, edition: str = "matin") -> MarketData:
     data = MarketData(now=now)
     client = None
     if token:
@@ -150,7 +155,7 @@ def fetch(token: Optional[str], now: pd.Timestamp) -> MarketData:
     # Toutes les requêtes principales et complémentaires partent en parallèle (ENTSO-E
     # peut mettre plusieurs dizaines de secondes par requête) ; les secours restent séquentiels.
     main = _entsoe_queries(client, now)
-    extra = _complement_queries(client, now)
+    extra = _complement_queries(client, now, edition)
     with ThreadPoolExecutor(max_workers=len(main) + len(extra)) as pool:
         primary = {name: pool.submit(data.attempt, name, query)
                    for name, (attr, query) in main.items()} if client is not None else {}
@@ -175,7 +180,8 @@ def fetch(token: Optional[str], now: pd.Timestamp) -> MarketData:
     for name, (attr, query) in extra.items():
         value = complements[name].result()
         if value is not None:
-            data.sources[name] = "Open-Meteo" if name == "Météo" else ENTSOE
+            data.sources[name] = {"Météo": "Open-Meteo",
+                                  "Prévision des prix": "modèle (ENTSO-E, Open-Meteo)"}.get(name, ENTSOE)
         setattr(data, attr, value)
     return data
 

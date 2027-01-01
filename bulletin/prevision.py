@@ -1,0 +1,314 @@
+"""Prévision du prix spot day-ahead France (horaire, avec fourchette).
+
+Modèle de gradient boosting par quantiles (10 %, 50 %, 90 %), un jeu de modèles par
+horizon : J+1 pour le bulletin du matin (avant l'enchère de midi), J+2 pour l'édition
+de 13h (une fois les prix J+1 connus).
+
+Données ouvertes :
+- prix spot France depuis 2023 (ENTSO-E) : niveau récent du marché, qui résume aussi
+  le coût du gaz et du CO2 (non disponibles en open data) ;
+- prévisions météo archivées puis courantes (Open-Meteo) : température France pondérée
+  par la population, vent à 100 m sur les zones éoliennes françaises et allemandes,
+  rayonnement solaire ;
+- calendrier : heure, jour de la semaine, jours fériés, trêve de Noël.
+
+L'historique (prix, météo) et le journal des prévisions sont gardés dans CACHE_DIR
+entre deux runs (cache GitHub Actions) ; seuls les derniers jours sont retéléchargés.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+import pandas as pd
+import requests
+
+from . import TZ
+
+CACHE_DIR = Path(os.environ.get("PREVISION_CACHE", ".cache/prevision"))
+DEBUT_HISTORIQUE = pd.Timestamp("2023-01-01", tz=TZ)  # après la crise de 2022
+QUANTILES = (0.1, 0.5, 0.9)
+JOURS_TEST = 60  # période de test hors échantillon pour mesurer la précision
+TIMEOUT = 120
+
+HIST_FORECAST = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+FORECAST = "https://api.open-meteo.com/v1/forecast"
+
+# Points météo : (latitude, longitude, poids).
+POINTS = {
+    "temp_fr": {  # grandes villes, poids ~ population
+        "Paris": (48.86, 2.35, 13.0), "Lyon": (45.76, 4.84, 2.3), "Marseille": (43.30, 5.37, 1.9),
+        "Lille": (50.63, 3.06, 1.5), "Toulouse": (43.60, 1.44, 1.5), "Bordeaux": (44.84, -0.58, 1.4),
+        "Nantes": (47.22, -1.55, 1.0), "Strasbourg": (48.58, 7.75, 0.9),
+    },
+    "vent_fr": {  # régions les plus équipées en éolien
+        "Hauts-de-France": (50.0, 2.8, 1.0), "Grand Est": (48.9, 4.4, 1.0), "Centre": (47.9, 1.5, 0.6),
+        "Bretagne": (48.2, -2.9, 0.5), "Occitanie": (43.3, 2.9, 0.6),
+    },
+    "vent_de": {
+        "Schleswig-Holstein": (54.3, 9.5, 1.0), "Basse-Saxe": (53.0, 8.0, 1.0), "Brandebourg": (52.5, 13.0, 0.8),
+        "Mer du Nord": (54.6, 6.5, 0.8), "Saxe-Anhalt": (51.5, 11.5, 0.6),
+    },
+    "soleil_fr": {"Provence": (43.9, 5.0, 1.0), "Nouvelle-Aquitaine": (44.6, 0.0, 1.0), "Centre": (47.3, 1.5, 0.6)},
+    "soleil_de": {"Bavière": (48.8, 11.5, 1.0), "Bade-Wurtemberg": (48.6, 9.0, 0.8), "Rhénanie": (51.2, 7.0, 0.6)},
+}
+VARIABLES = {"temp_fr": "temperature_2m", "vent_fr": "wind_speed_100m", "vent_de": "wind_speed_100m",
+             "soleil_fr": "shortwave_radiation", "soleil_de": "shortwave_radiation"}
+
+
+# --- Calendrier ------------------------------------------------------------------
+
+
+def _paques(annee: int) -> pd.Timestamp:
+    """Dimanche de Pâques (algorithme de Meeus/Jones/Butcher)."""
+    a, b, c = annee % 19, annee // 100, annee % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    mois = (h + l - 7 * m + 114) // 31
+    jour = ((h + l - 7 * m + 114) % 31) + 1
+    return pd.Timestamp(year=annee, month=mois, day=jour)
+
+
+def jours_feries(annee: int) -> set:
+    fixes = [(1, 1), (5, 1), (5, 8), (7, 14), (8, 15), (11, 1), (11, 11), (12, 25)]
+    p = _paques(annee)
+    mobiles = [p + pd.Timedelta(days=n) for n in (1, 39, 50)]  # lundi de Pâques, Ascension, Pentecôte
+    return {pd.Timestamp(year=annee, month=m, day=j).date() for m, j in fixes} | {d.date() for d in mobiles}
+
+
+# --- Données -----------------------------------------------------------------------
+
+
+def _hourly(series: pd.Series) -> pd.Series:
+    s = series.dropna()
+    s.index = s.index.tz_convert(TZ)
+    return s.resample("h").mean().dropna()
+
+
+def _weather_request(url: str, params: dict) -> pd.DataFrame:
+    """Une colonne par groupe de points (moyenne pondérée), au pas horaire, heure de Paris."""
+    cols = {}
+    for groupe, points in POINTS.items():
+        var = VARIABLES[groupe]
+        resp = requests.get(url, params={
+            **params, "hourly": var, "timezone": TZ,
+            "latitude": ",".join(str(p[0]) for p in points.values()),
+            "longitude": ",".join(str(p[1]) for p in points.values()),
+        }, timeout=TIMEOUT)
+        resp.raise_for_status()
+        payload = resp.json()
+        payload = payload if isinstance(payload, list) else [payload]
+        poids = [p[2] for p in points.values()]
+        series = [pd.Series(loc["hourly"][var], index=pd.to_datetime(loc["hourly"]["time"]), dtype=float) * w
+                  for loc, w in zip(payload, poids)]
+        cols[groupe] = pd.concat(series, axis=1).sum(axis=1, min_count=len(series)) / sum(poids)
+    df = pd.DataFrame(cols)
+    df.index = df.index.tz_localize(TZ, ambiguous="NaT", nonexistent="NaT")
+    return df[df.index.notna()].dropna(how="all")
+
+
+def weather_history(start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    return _weather_request(HIST_FORECAST, {"start_date": f"{start:%Y-%m-%d}", "end_date": f"{end:%Y-%m-%d}"})
+
+
+def weather_forecast() -> pd.DataFrame:
+    return _weather_request(FORECAST, {"past_days": 3, "forecast_days": 4})
+
+
+def _load_cache(name: str):
+    path = CACHE_DIR / f"{name}.pkl"
+    return pd.read_pickle(path) if path.exists() else None
+
+
+def _save_cache(name: str, obj) -> None:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    pd.to_pickle(obj, CACHE_DIR / f"{name}.pkl")
+
+
+def _merge(old: Optional[pd.Series | pd.DataFrame], new):
+    if old is None:
+        return new.sort_index()
+    out = pd.concat([old, new])
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
+def update_history(fetch_prices: Callable[[pd.Timestamp, pd.Timestamp], pd.Series],
+                   now: pd.Timestamp) -> tuple[pd.Series, pd.DataFrame]:
+    """Historique horaire des prix et de la météo, complété depuis le cache."""
+    end = now.normalize() + pd.Timedelta(days=2)
+    prices, meteo = _load_cache("prix"), _load_cache("meteo")
+
+    start_p = DEBUT_HISTORIQUE if prices is None else prices.index.max().normalize() - pd.Timedelta(days=3)
+    prices = _merge(prices, _hourly(fetch_prices(start_p, end)))
+    _save_cache("prix", prices)
+
+    start_m = DEBUT_HISTORIQUE if meteo is None else meteo.index.max().normalize() - pd.Timedelta(days=5)
+    meteo = _merge(meteo, weather_history(start_m, now.normalize() - pd.Timedelta(days=1)))
+    _save_cache("meteo", meteo)
+    return prices, meteo
+
+
+# --- Variables explicatives ------------------------------------------------------
+
+
+def features(index: pd.DatetimeIndex, horizon: int, prices: pd.Series, meteo: pd.DataFrame) -> pd.DataFrame:
+    """Variables pour chaque heure de `index`, avec les prix connus jusqu'au jour T - horizon."""
+    idx = pd.DatetimeIndex(index)
+    day = idx.normalize()
+    d0 = day - pd.Timedelta(days=horizon)  # dernier jour dont les prix sont connus
+    daily = prices.groupby(prices.index.normalize()).mean()
+    daily_peak = prices[prices.index.hour.isin(range(8, 20))]
+    daily_peak = daily_peak.groupby(daily_peak.index.normalize()).mean()
+    roll7 = daily.rolling(7, min_periods=5).mean()
+    fer = set()
+    for an in set(idx.year):
+        fer |= jours_feries(an)
+
+    def same_hour(offset_days):
+        keys = idx - pd.Timedelta(days=offset_days)
+        return prices.reindex(keys).to_numpy()
+
+    X = pd.DataFrame(index=idx)
+    X["heure"] = idx.hour
+    X["jour_semaine"] = idx.dayofweek
+    X["jour_annee"] = idx.dayofyear
+    X["ferie"] = [d.date() in fer for d in day]
+    X["treve_noel"] = [(d.month == 12 and d.day >= 24) or (d.month == 1 and d.day <= 1) for d in day]
+    X["prix_j0_base"] = daily.reindex(d0).to_numpy()
+    X["prix_j0_pointe"] = daily_peak.reindex(d0).to_numpy()
+    X["prix_j0_meme_heure"] = same_hour(horizon)
+    X["prix_7j_base"] = roll7.reindex(d0).to_numpy()
+    X["prix_j7_meme_heure"] = same_hour(7)
+    X["jour_semaine_j0"] = d0.dayofweek
+    m = meteo.reindex(idx)
+    for col in POINTS:
+        X[col] = m[col].to_numpy()
+    X["temp_fr_jour"] = m["temp_fr"].groupby(day).transform("mean").to_numpy()
+    X["vent_fr_jour"] = m["vent_fr"].groupby(day).transform("mean").to_numpy()
+    X["vent_de_jour"] = m["vent_de"].groupby(day).transform("mean").to_numpy()
+    return X.astype(float)
+
+
+# --- Modèle ----------------------------------------------------------------------
+
+
+def _fit(X: pd.DataFrame, y: pd.Series) -> dict:
+    from sklearn.ensemble import HistGradientBoostingRegressor
+
+    models = {}
+    for q in QUANTILES:
+        m = HistGradientBoostingRegressor(loss="quantile", quantile=q, max_iter=400, learning_rate=0.05,
+                                          max_leaf_nodes=31, min_samples_leaf=40, random_state=0)
+        models[q] = m.fit(X, y)
+    return models
+
+
+def _predict(models: dict, X: pd.DataFrame) -> pd.DataFrame:
+    out = pd.DataFrame({f"q{int(q * 100)}": models[q].predict(X) for q in QUANTILES}, index=X.index)
+    # Quantiles croissants même si les modèles se croisent localement.
+    vals = np.sort(out.to_numpy(), axis=1)
+    return pd.DataFrame(vals, index=out.index, columns=out.columns)
+
+
+def training_set(horizon: int, prices: pd.Series, meteo: pd.DataFrame, until: pd.Timestamp):
+    idx = prices.index[(prices.index >= DEBUT_HISTORIQUE + pd.Timedelta(days=10)) & (prices.index < until)]
+    X = features(idx, horizon, prices, meteo)
+    y = prices.reindex(idx)
+    ok = X[["prix_j0_base", "prix_j0_meme_heure", "temp_fr", "vent_fr", "vent_de"]].notna().all(axis=1) & y.notna()
+    return X[ok], y[ok]
+
+
+def backtest(horizon: int, prices: pd.Series, meteo: pd.DataFrame, last_day: pd.Timestamp) -> dict:
+    """Précision hors échantillon sur les JOURS_TEST derniers jours connus."""
+    start_test = last_day - pd.Timedelta(days=JOURS_TEST - 1)
+    X, y = training_set(horizon, prices, meteo, last_day + pd.Timedelta(days=1))
+    train = X.index < start_test
+    models = _fit(X[train], y[train])
+    pred = _predict(models, X[~train])
+    yt = y[~train]
+    day = yt.index.normalize()
+    base_err = (pred["q50"].groupby(day).mean() - yt.groupby(day).mean()).abs()
+    naive = (X.loc[~train, "prix_j0_base"].groupby(day).mean() - yt.groupby(day).mean()).abs()
+    couverture = ((yt >= pred["q10"]) & (yt <= pred["q90"])).mean()
+    return {"mae_horaire": float((pred["q50"] - yt).abs().mean()), "mae_base": float(base_err.mean()),
+            "mae_base_naif": float(naive.mean()), "couverture": float(couverture), "jours": int(day.nunique())}
+
+
+@dataclass
+class PriceForecast:
+    day: pd.Timestamp  # jour prévu
+    horizon: int
+    hourly: pd.DataFrame  # colonnes q10, q50, q90, index horaire
+    precision: dict = field(default_factory=dict)
+    journal: Optional[pd.DataFrame] = None  # prévisions passées (cf. log_forecast)
+
+    def base(self, col: str = "q50") -> float:
+        return float(self.hourly[col].mean())
+
+    def peak(self, col: str = "q50") -> float:
+        h = self.hourly[self.hourly.index.hour.isin(range(8, 20))]
+        return float(h[col].mean())
+
+
+def log_forecast(fc: PriceForecast, now: pd.Timestamp) -> pd.DataFrame:
+    """Ajoute la prévision au journal (une ligne par jour prévu et horizon)."""
+    journal = _load_cache("journal")
+    row = pd.DataFrame([{"jour": fc.day, "horizon": fc.horizon, "emise": now, "base": fc.base(),
+                         "pointe": fc.peak(), "horaire": fc.hourly["q50"].to_dict()}])
+    journal = row if journal is None else pd.concat(
+        [journal[~((journal["jour"] == fc.day) & (journal["horizon"] == fc.horizon))], row], ignore_index=True)
+    journal = journal[journal["jour"] >= now.normalize() - pd.Timedelta(days=120)]
+    _save_cache("journal", journal)
+    return journal
+
+
+def forecast(fetch_prices: Callable, now: pd.Timestamp, horizon: int) -> PriceForecast:
+    """Prévision horaire du jour now + horizon, entraînée sur tout l'historique disponible."""
+    prices, meteo_hist = update_history(fetch_prices, now)
+    meteo = _merge(meteo_hist, weather_forecast())
+    target = now.normalize() + pd.Timedelta(days=horizon)
+    last_known = prices.index.max().normalize()
+    if last_known < target - pd.Timedelta(days=horizon):
+        raise RuntimeError(f"prix du {target - pd.Timedelta(days=horizon):%d/%m} indisponibles")
+
+    X, y = training_set(horizon, prices, meteo, target)
+    models = _fit(X, y)
+    idx = pd.date_range(target, target + pd.Timedelta(days=1), freq="h", tz=TZ, inclusive="left")
+    Xt = features(idx, horizon, prices, meteo)
+    if Xt[["temp_fr", "vent_fr", "vent_de"]].isna().any().any():
+        raise RuntimeError("prévisions météo incomplètes pour le jour prévu")
+    fc = PriceForecast(day=target, horizon=horizon, hourly=_predict(models, Xt))
+    fc.precision = backtest(horizon, prices, meteo, target - pd.Timedelta(days=horizon))
+    fc.journal = log_forecast(fc, now)
+    print(f"[prévision] J+{horizon} {target:%d/%m} : base {fc.base():.1f} €/MWh "
+          f"(test {fc.precision['jours']} j : écart base {fc.precision['mae_base']:.1f} €, "
+          f"naïf {fc.precision['mae_base_naif']:.1f} €)", file=sys.stderr)
+    return fc
+
+
+def previous_vs_actual(journal: Optional[pd.DataFrame], prices: Optional[pd.Series], day: pd.Timestamp,
+                       horizon: int) -> Optional[dict]:
+    """Prévision émise pour `day` (même horizon) comparée aux prix publiés ; écart moyen sur 30 jours."""
+    if journal is None or prices is None or prices.empty:
+        return None
+    hp = _hourly(prices)
+    daily = hp.groupby(hp.index.normalize()).mean()
+    j = journal[journal["horizon"] == horizon].copy()
+    j["reel"] = j["jour"].map(daily)
+    j = j.dropna(subset=["reel"])
+    row = j[j["jour"] == day]
+    if row.empty:
+        return None
+    recent = j[j["jour"] > day - pd.Timedelta(days=30)]
+    return {"jour": day, "prevu": float(row["base"].iloc[0]), "reel": float(row["reel"].iloc[0]),
+            "ecart_moyen_30j": float((recent["base"] - recent["reel"]).abs().mean()), "n_30j": int(len(recent))}

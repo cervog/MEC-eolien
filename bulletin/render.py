@@ -9,6 +9,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from . import analysis as an
 from . import indicators as ind
+from . import prevision as pv
 from .sources import FRONTIERES, VOISINS_PRIX, MarketData
 
 SEUIL_RETOURS_MW = 100  # en dessous, les retours sont seulement comptés dans le total
@@ -120,6 +121,17 @@ def build_context(data: MarketData, edition: str = "matin") -> dict:
             {"h": h, "prix": nombre(p), "fond": couleur_prix(p, lo, hi)} for h, p in profil.hourly.items()
         ]
 
+    prevision, prevision_cells, prevision_bilan = data.prevision, [], None
+    if prevision is not None:
+        h = prevision.hourly
+        lo, hi = max(h["q50"].min(), 0), h["q50"].max()
+        prevision_cells = [{"h": t.hour, "prix": nombre(p), "fond": couleur_prix(p, lo, hi),
+                            "fourchette": f"{nombre(a)}–{nombre(b)}"}
+                           for t, p, a, b in zip(h.index, h["q50"], h["q10"], h["q90"])]
+        # Prévision émise pour le dernier jour publié (même horizon), comparée au réalisé.
+        jour_bilan = today + day if midi else today
+        prevision_bilan = pv.previous_vs_actual(prevision.journal, data.prices, jour_bilan, prevision.horizon)
+
     outages = ind.latest_outages(data.outages)
     current = ind.current_outages(outages, now)
     dispo = ind.availability_by_filiere(current, data.installed)
@@ -159,6 +171,9 @@ def build_context(data: MarketData, edition: str = "matin") -> dict:
         "reference": reference,
         "profil": profil,
         "profil_cells": profil_cells,
+        "prevision": prevision,
+        "prevision_cells": prevision_cells,
+        "prevision_bilan": prevision_bilan,
         "mix": None if midi else ind.generation_mix(data.generation),
         "dispo": dispo,
         "nucleaire": nucleaire,
@@ -178,6 +193,8 @@ def subject(ctx: dict) -> str:
         parts = [f"Bulletin J+1 électricité FR – {ctx['now'] + pd.Timedelta(days=1):%d/%m/%Y}"]
         if ctx["lendemain"] is not None:
             parts.append(f"Spot base {nombre(ctx['lendemain'].base)} €/MWh")
+        if ctx.get("prevision") is not None:
+            parts.append(f"Prév. J+2 {nombre(ctx['prevision'].base())} €/MWh")
         if ctx["aujourdhui"].nuclear is not None:
             parts.append(f"Nucléaire dispo demain {nombre(ctx['aujourdhui'].nuclear, 1)} GW")
         return " · ".join(parts)
@@ -186,6 +203,8 @@ def subject(ctx: dict) -> str:
         parts.append(f"Spot J+1 base {nombre(ctx['lendemain'].base)} €/MWh")
     elif ctx["jour"] is not None:
         parts.append(f"Spot J base {nombre(ctx['jour'].base)} €/MWh")
+    if ctx.get("prevision") is not None and ctx["lendemain"] is None:
+        parts.append(f"Prév. J+1 {nombre(ctx['prevision'].base())} €/MWh")
     nuc = ctx["nucleaire"]
     if nuc is not None and "dispo_mw" in nuc:
         parts.append(f"Nucléaire dispo {nombre(nuc['dispo_mw'] / 1000, 1)} GW")

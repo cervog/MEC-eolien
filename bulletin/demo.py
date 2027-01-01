@@ -133,6 +133,21 @@ def demo_weather(today: pd.Timestamp) -> pd.DataFrame:
     return df
 
 
+def demo_prevision(now: pd.Timestamp):
+    from .prevision import PriceForecast
+
+    today = now.normalize()
+    target = today + pd.Timedelta(days=1)
+    idx = pd.date_range(target, periods=24, freq="h", tz=TZ)
+    q50 = demo_prices(target, days=1, seed=7).resample("h").mean().to_numpy() + 4
+    hourly = pd.DataFrame({"q10": q50 - 18, "q50": q50, "q90": q50 + 22}, index=idx)
+    journal = pd.DataFrame([{"jour": today, "horizon": 1, "emise": now - pd.Timedelta(days=1),
+                             "base": 71.0, "pointe": 80.0, "horaire": {}}])
+    return PriceForecast(day=target, horizon=1, hourly=hourly, journal=journal,
+                         precision={"mae_horaire": 14.2, "mae_base": 9.8, "mae_base_naif": 13.5,
+                                    "couverture": 0.78, "jours": 60})
+
+
 def demo_data(now: pd.Timestamp) -> MarketData:
     today = now.normalize()
     start = today - pd.Timedelta(days=1)
@@ -155,6 +170,7 @@ def demo_data(now: pd.Timestamp) -> MarketData:
         neighbour_prices={z: demo_prices(start, seed=i + 1) + shift for i, (z, shift) in
                           enumerate({"DE_LU": 18.0, "BE": 4.0, "NL": 9.0, "CH": 12.0, "IT_NORD": 35.0, "ES": -6.0}.items())},
         weather=demo_weather(today),
+        prevision=demo_prevision(now),
         sources={name: "démo" for name in ("Prix spot", "Production", "Capacités installées", "Indisponibilités",
                                             "Météo", "Consommation", "Échanges aux frontières", "Prix des voisins")},
     )
