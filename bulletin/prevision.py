@@ -314,6 +314,18 @@ def _comparer(horizon, prices, meteo, last_day) -> None:
     """Diagnostic : précision de variantes du modèle sur plusieurs périodes de test (journal du run)."""
     global REFERENCE, JOURS_TEST
     sauve = REFERENCE, JOURS_TEST
+    X, y = training_set(horizon, prices, meteo, last_day + pd.Timedelta(days=1))
+    d = X.index.normalize()
+    jour = pd.DataFrame({"prix": y.groupby(d).mean(), **{c: X[c].groupby(d).mean() for c in POINTS}})
+    print(f"[diagnostic] {len(X)} lignes, {X.index.min():%d/%m/%Y} -> {X.index.max():%d/%m/%Y} ; "
+          f"prix {len(prices)} h ({prices.index.min():%d/%m/%Y} -> {prices.index.max():%d/%m/%Y}), "
+          f"météo {len(meteo)} h ({meteo.index.min():%d/%m/%Y} -> {meteo.index.max():%d/%m/%Y})", file=sys.stderr)
+    for periode, sub in (("tout", jour), ("180 derniers jours", jour.iloc[-180:])):
+        corr = sub.corr()["prix"].drop("prix").round(2).to_dict()
+        print(f"[diagnostic] corrélation prix journalier / météo ({periode}) : {corr}", file=sys.stderr)
+    print(f"[diagnostic] moyennes météo par année : "
+          f"{jour[list(POINTS)].groupby(jour.index.year).mean().round(1).to_dict('index')}", file=sys.stderr)
+    print(f"[diagnostic] 10 derniers jours : {jour.tail(10).round(1).to_dict('index')}", file=sys.stderr)
     try:
         for jours in (60, 180):
             for ref in (None, "prix_7j_base", "prix_j0_base", "prix_dernier_ouvre"):
